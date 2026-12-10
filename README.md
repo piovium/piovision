@@ -35,7 +35,7 @@ Ultra-fast pure-Rust reimplementation of `deck-vision` for Genius Invokation TCG
 
 ## Setup with `mise`
 
-Toolchain is pinned in `mise.toml` (`rust = "1.96.1"`):
+Toolchain is pinned in `mise.toml` (`rust = "1.100.1"`):
 
 ```sh
 mise trust
