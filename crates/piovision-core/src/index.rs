@@ -1,10 +1,13 @@
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image, ImageRef},
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::DeckVisionError;
-use crate::image_io::{RgbImage, decode_image_bytes, resize_rgb_cropped_into, resize_rgb_into, rgb_to_gray_bt601};
-use fast_image_resize::{FilterType, ResizeAlg, Resizer};
+use crate::image_io::{RgbImage, decode_image_bytes, resize_rgb_into};
 
 pub const COARSE_W: u32 = 8;
 pub const COARSE_H: u32 = 14;
@@ -13,12 +16,19 @@ pub const COARSE_LEN: usize = (COARSE_W as usize) * (COARSE_H as usize) * 3; // 
 pub const FINE_W: u32 = 35;
 pub const FINE_H: u32 = 60;
 pub const FINE_RGB_LEN: usize = (FINE_W as usize) * (FINE_H as usize) * 3; // 6300
-pub const FINE_GRAY_LEN: usize = (FINE_W as usize) * (FINE_H as usize); // 2100
 
-pub const INNER_MARGIN: f64 = 0.08;
+// 8% inner crop inside the 35x60 fine template grid.
+pub const FINE_INNER_X0: usize = 3;
+pub const FINE_INNER_X1: usize = 32; // width = 29
+pub const FINE_INNER_Y0: usize = 5;
+pub const FINE_INNER_Y1: usize = 55; // height = 50
+pub const FINE_INNER_W: u32 = (FINE_INNER_X1 - FINE_INNER_X0) as u32;
+pub const FINE_INNER_H: u32 = (FINE_INNER_Y1 - FINE_INNER_Y0) as u32;
+pub const FINE_INNER_PIXELS: usize = (FINE_INNER_X1 - FINE_INNER_X0) * (FINE_INNER_Y1 - FINE_INNER_Y0); // 1450
+pub const FINE_INNER_RGB_LEN: usize = FINE_INNER_PIXELS * 3; // 4350
 
 const INDEX_MAGIC: &[u8; 4] = b"PIOV";
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +44,7 @@ pub struct CardAsset {
     pub kind: CardKind,
     pub name: String,
     pub card_face: String,
+    #[serde(default)]
     pub image_path: String,
 }
 
@@ -43,24 +54,7 @@ pub struct TemplateIndex {
     /// Flat row-major `[cards.len() * COARSE_LEN]`, zero-mean unit-L2 normalized.
     pub coarse_inner: Vec<f32>,
     /// Flat row-major `[cards.len() * FINE_RGB_LEN]`.
-    pub fine_inner_rgb: Vec<u8>,
-    /// Flat row-major `[cards.len() * FINE_RGB_LEN]`.
     pub fine_full_rgb: Vec<u8>,
-    /// Flat row-major `[cards.len() * FINE_GRAY_LEN]`.
-    pub fine_inner_gray: Vec<u8>,
-}
-
-#[inline]
-pub fn compute_inner_crop_bounds(width: u32, height: u32, margin: f64) -> (u32, u32, u32, u32) {
-    let x0 = ((width as f64) * margin) as u32;
-    let x1 = ((width as f64) * (1.0 - margin)) as u32;
-    let y0 = ((height as f64) * margin) as u32;
-    let y1 = ((height as f64) * (1.0 - margin)) as u32;
-    if x1 > x0 && y1 > y0 {
-        (x0, y0, x1 - x0, y1 - y0)
-    } else {
-        (0, 0, width, height)
-    }
 }
 
 #[inline]
@@ -88,15 +82,34 @@ pub fn normalize_coarse_descriptor(rgb_8x14: &[u8], out: &mut [f32; COARSE_LEN])
     }
 }
 
-pub fn extract_card_features(
+#[inline]
+pub fn extract_coarse_from_fine_full(
     resizer: &mut Resizer,
-    img: &RgbImage,
-) -> (
-    [f32; COARSE_LEN],
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
+    fine_full: &[u8],
+    coarse_rgb: &mut [u8; COARSE_LEN],
+    coarse_out: &mut [f32; COARSE_LEN],
 ) {
+    debug_assert_eq!(fine_full.len(), FINE_RGB_LEN);
+    let src_img =
+        ImageRef::new(FINE_W, FINE_H, fine_full, PixelType::U8x3).expect("valid fine template");
+    let mut dst_img =
+        Image::from_slice_u8(COARSE_W, COARSE_H, coarse_rgb, PixelType::U8x3)
+            .expect("valid coarse template");
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .crop(
+            FINE_INNER_X0 as f64,
+            FINE_INNER_Y0 as f64,
+            FINE_INNER_W as f64,
+            FINE_INNER_H as f64,
+        );
+    resizer
+        .resize(&src_img, &mut dst_img, &options)
+        .expect("coarse crop resize succeeds");
+    normalize_coarse_descriptor(coarse_rgb, coarse_out);
+}
+
+pub fn extract_card_feature(resizer: &mut Resizer, img: &RgbImage) -> ([f32; COARSE_LEN], Vec<u8>) {
     let alg = ResizeAlg::Convolution(FilterType::Bilinear);
     let mut fine_full = vec![0u8; FINE_RGB_LEN];
     resize_rgb_into(
@@ -110,95 +123,49 @@ pub fn extract_card_features(
         alg,
     );
 
-    let (ix, iy, iw, ih) = compute_inner_crop_bounds(img.width, img.height, INNER_MARGIN);
-    let mut fine_inner = vec![0u8; FINE_RGB_LEN];
-    resize_rgb_cropped_into(
-        resizer,
-        img,
-        ix,
-        iy,
-        iw,
-        ih,
-        FINE_W,
-        FINE_H,
-        &mut fine_inner,
-        alg,
-    );
-
-    let mut fine_inner_gray = vec![0u8; FINE_GRAY_LEN];
-    rgb_to_gray_bt601(&fine_inner, &mut fine_inner_gray);
-
     let mut coarse_rgb = [0u8; COARSE_LEN];
-    resize_rgb_into(
-        resizer,
-        &fine_inner,
-        FINE_W,
-        FINE_H,
-        COARSE_W,
-        COARSE_H,
-        &mut coarse_rgb,
-        alg,
-    );
     let mut coarse = [0.0f32; COARSE_LEN];
-    normalize_coarse_descriptor(&coarse_rgb, &mut coarse);
+    extract_coarse_from_fine_full(resizer, &fine_full, &mut coarse_rgb, &mut coarse);
+    (coarse, fine_full)
+}
 
-    (coarse, fine_inner, fine_full, fine_inner_gray)
+pub fn extract_feature_from_bytes(
+    bytes: &[u8],
+) -> Result<([f32; COARSE_LEN], Vec<u8>), DeckVisionError> {
+    let img = decode_image_bytes(bytes)?;
+    let mut resizer = Resizer::new();
+    Ok(extract_card_feature(&mut resizer, &img))
 }
 
 impl TemplateIndex {
     pub fn build_from_images(items: &[(CardAsset, RgbImage)]) -> Self {
         let features: Vec<_> = items
             .par_iter()
-            .map_init(Resizer::new, |resizer, (_card, img)| {
-                extract_card_features(resizer, img)
+            .map_init(Resizer::new, |resizer, (card, img)| {
+                let (coarse, fine_full) = extract_card_feature(resizer, img);
+                (card.clone(), coarse, fine_full)
             })
             .collect();
+        Self::from_card_features(features)
+    }
 
+    pub fn from_card_features(items: Vec<(CardAsset, [f32; COARSE_LEN], Vec<u8>)>) -> Self {
         let n = items.len();
         let mut cards = Vec::with_capacity(n);
         let mut coarse_inner = Vec::with_capacity(n * COARSE_LEN);
-        let mut fine_inner_rgb = Vec::with_capacity(n * FINE_RGB_LEN);
         let mut fine_full_rgb = Vec::with_capacity(n * FINE_RGB_LEN);
-        let mut fine_inner_gray = Vec::with_capacity(n * FINE_GRAY_LEN);
 
-        for ((card, _), (coarse, f_inner, f_full, f_gray)) in items.iter().zip(features) {
-            cards.push(card.clone());
+        for (card, coarse, f_full) in items {
+            cards.push(card);
             coarse_inner.extend_from_slice(&coarse);
-            fine_inner_rgb.extend_from_slice(&f_inner);
             fine_full_rgb.extend_from_slice(&f_full);
-            fine_inner_gray.extend_from_slice(&f_gray);
         }
 
         Self {
             cards,
             coarse_inner,
-            fine_inner_rgb,
             fine_full_rgb,
-            fine_inner_gray,
         }
-    }
-
-    pub fn build_from_encoded_cards(
-        items: &[(CardAsset, Vec<u8>)],
-    ) -> Result<Self, DeckVisionError> {
-        let decoded: Vec<(CardAsset, RgbImage)> = items
-            .par_iter()
-            .map(|(card, bytes)| {
-                let img = decode_image_bytes(bytes).map_err(|e| {
-                    DeckVisionError::with_details(
-                        "asset_cache_invalid",
-                        "A cached card-face image is unreadable; refresh assets.",
-                        json!({
-                            "card_face": card.card_face,
-                            "path": card.image_path,
-                            "cause": e.message,
-                        }),
-                    )
-                })?;
-                Ok((card.clone(), img))
-            })
-            .collect::<Result<Vec<_>, DeckVisionError>>()?;
-        Ok(Self::build_from_images(&decoded))
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, DeckVisionError> {
@@ -212,13 +179,7 @@ impl TemplateIndex {
         let n = self.cards.len();
         let meta_len = meta.len();
         let pad = (4 - (meta_len % 4)) % 4;
-        let total = 16
-            + meta_len
-            + pad
-            + n * COARSE_LEN * 4
-            + n * FINE_RGB_LEN
-            + n * FINE_RGB_LEN
-            + n * FINE_GRAY_LEN;
+        let total = 16 + meta_len + pad + n * COARSE_LEN * 4 + n * FINE_RGB_LEN;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(INDEX_MAGIC);
         out.extend_from_slice(&INDEX_VERSION.to_le_bytes());
@@ -229,9 +190,7 @@ impl TemplateIndex {
         for &v in &self.coarse_inner {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        out.extend_from_slice(&self.fine_inner_rgb);
         out.extend_from_slice(&self.fine_full_rgb);
-        out.extend_from_slice(&self.fine_inner_gray);
         Ok(out)
     }
 
@@ -261,8 +220,7 @@ impl TemplateIndex {
 
         let coarse_bytes = n * COARSE_LEN * 4;
         let fine_rgb_bytes = n * FINE_RGB_LEN;
-        let fine_gray_bytes = n * FINE_GRAY_LEN;
-        let expected_len = data_start + coarse_bytes + fine_rgb_bytes * 2 + fine_gray_bytes;
+        let expected_len = data_start + coarse_bytes + fine_rgb_bytes;
         if bytes.len() != expected_len {
             return Err(err("Template index payload length mismatch."));
         }
@@ -274,21 +232,37 @@ impl TemplateIndex {
         }
         offset += coarse_bytes;
 
-        let fine_inner_rgb = bytes[offset..offset + fine_rgb_bytes].to_vec();
-        offset += fine_rgb_bytes;
-
         let fine_full_rgb = bytes[offset..offset + fine_rgb_bytes].to_vec();
-        offset += fine_rgb_bytes;
-
-        let fine_inner_gray = bytes[offset..offset + fine_gray_bytes].to_vec();
 
         Ok(Self {
             cards,
             coarse_inner,
-            fine_inner_rgb,
             fine_full_rgb,
-            fine_inner_gray,
         })
+    }
+
+    pub fn build_from_encoded_cards(
+        items: &[(CardAsset, Vec<u8>)],
+    ) -> Result<Self, DeckVisionError> {
+        let features: Vec<(CardAsset, [f32; COARSE_LEN], Vec<u8>)> = items
+            .par_iter()
+            .map_init(Resizer::new, |resizer, (card, bytes)| {
+                let img = decode_image_bytes(bytes).map_err(|e| {
+                    DeckVisionError::with_details(
+                        "asset_cache_invalid",
+                        "A cached card-face image is unreadable; refresh assets.",
+                        json!({
+                            "card_face": card.card_face,
+                            "path": card.image_path,
+                            "cause": e.message,
+                        }),
+                    )
+                })?;
+                let (coarse, fine_full) = extract_card_feature(resizer, &img);
+                Ok((card.clone(), coarse, fine_full))
+            })
+            .collect::<Result<Vec<_>, DeckVisionError>>()?;
+        Ok(Self::from_card_features(features))
     }
 }
 
@@ -312,8 +286,6 @@ mod tests {
         let loaded = TemplateIndex::from_bytes(&bytes).unwrap();
         assert_eq!(loaded.cards, vec![card]);
         assert_eq!(loaded.coarse_inner, index.coarse_inner);
-        assert_eq!(loaded.fine_inner_rgb, index.fine_inner_rgb);
         assert_eq!(loaded.fine_full_rgb, index.fine_full_rgb);
-        assert_eq!(loaded.fine_inner_gray, index.fine_inner_gray);
     }
 }

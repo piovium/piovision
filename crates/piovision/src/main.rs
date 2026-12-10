@@ -4,6 +4,9 @@ mod server;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::{Parser, Subcommand};
 use piovision_core::error::DeckVisionError;
 use piovision_core::recognize::recognize_image_bytes;
@@ -65,8 +68,43 @@ fn print_error_and_exit(err: &DeckVisionError) -> ExitCode {
     ExitCode::from(2)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn read_thread_limit(env_key: &str, max_default: usize) -> usize {
+    if let Ok(raw) = std::env::var(env_key)
+        && let Ok(val) = raw.trim().parse::<usize>()
+        && val > 0
+    {
+        return val;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    cpus.clamp(1, max_default)
+}
+
+fn main() -> ExitCode {
+    let rayon_threads = read_thread_limit("RAYON_NUM_THREADS", 4);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon_threads)
+        .build_global();
+
+    let tokio_threads = read_thread_limit("TOKIO_WORKER_THREADS", 2);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(tokio_threads)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to build async runtime: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
     let cache_dir = cli.cache_dir.as_deref();
     let endpoint = cli.endpoint.as_deref();

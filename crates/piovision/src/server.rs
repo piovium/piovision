@@ -154,11 +154,7 @@ pub fn create_app_for_server(settings: ServerSettings) -> Router {
 fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
     let initial_index = {
         let store = settings.store();
-        if store.is_ready() {
-            store.load_template_index_sync().ok().map(Arc::new)
-        } else {
-            None
-        }
+        store.load_cached_template_index_sync().ok().map(Arc::new)
     };
 
     let state = AppState {

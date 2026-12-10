@@ -1,13 +1,13 @@
-use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use directories::ProjectDirs;
 use futures::stream::{self, StreamExt};
-use memmap2::Mmap;
 use piovision_core::error::DeckVisionError;
-use piovision_core::index::{CardAsset, CardKind, TemplateIndex};
+use piovision_core::index::{
+    COARSE_LEN, CardAsset, CardKind, TemplateIndex, extract_feature_from_bytes,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha1::{Digest, Sha1};
@@ -70,24 +70,10 @@ pub fn endpoint_cache_key(endpoint: &str) -> String {
     hex
 }
 
-pub fn safe_filename(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone)]
 pub struct AssetStore {
     pub endpoint: String,
     pub cache_dir: PathBuf,
-    pub images_dir: PathBuf,
     pub metadata_path: PathBuf,
     pub templates_path: PathBuf,
 }
@@ -102,7 +88,6 @@ impl AssetStore {
             .unwrap_or_else(default_cache_dir);
         let scoped_dir = base_dir.join(endpoint_cache_key(&endpoint));
         Self {
-            images_dir: scoped_dir.join("images"),
             metadata_path: scoped_dir.join("cards.json"),
             templates_path: scoped_dir.join("templates.bin"),
             cache_dir: scoped_dir,
@@ -121,20 +106,13 @@ impl AssetStore {
             .filter(|c| c.kind == CardKind::Character)
             .count();
         let actions = cards.iter().filter(|c| c.kind == CardKind::Action).count();
-        let images_cached = std::fs::read_dir(&self.images_dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| e.path().is_file())
-                    .count()
-            })
-            .unwrap_or(0);
+        let templates_cached = self.templates_path.exists();
         AssetInfo {
             endpoint: self.endpoint.clone(),
             cache_dir: self.cache_dir.to_string_lossy().into_owned(),
             metadata_cached: self.metadata_path.exists(),
-            templates_cached: self.templates_path.exists(),
-            images_cached,
+            templates_cached,
+            images_cached: if templates_cached { cards.len() } else { 0 },
             characters,
             actions,
         }
@@ -173,6 +151,8 @@ impl AssetStore {
         })
     }
 
+    /// Streams card-face downloads and extracts compact template features on the fly,
+    /// avoiding holding decoded full-resolution images in RAM or writing 39 MB of raw images to disk.
     pub async fn refresh(&self) -> Result<(Vec<CardAsset>, TemplateIndex), DeckVisionError> {
         std::fs::create_dir_all(&self.cache_dir).map_err(|e| {
             DeckVisionError::with_details(
@@ -181,18 +161,11 @@ impl AssetStore {
                 json!({ "cause": e.to_string() }),
             )
         })?;
-        std::fs::create_dir_all(&self.images_dir).map_err(|e| {
-            DeckVisionError::with_details(
-                "asset_fetch_failed",
-                "Failed to create asset images directory.",
-                json!({ "cause": e.to_string() }),
-            )
-        })?;
 
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
+            .pool_max_idle_per_host(16)
             .build()
             .map_err(|e| {
                 DeckVisionError::with_details(
@@ -209,30 +182,64 @@ impl AssetStore {
             get_json_with_retry(&client, &act_url),
         )?;
 
-        let mut cards = parse_cards(&char_res, CardKind::Character, &self.images_dir);
-        cards.extend(parse_cards(&act_res, CardKind::Action, &self.images_dir));
+        let mut cards = parse_cards(&char_res, CardKind::Character);
+        cards.extend(parse_cards(&act_res, CardKind::Action));
 
-        let missing: Vec<CardAsset> = cards
-            .iter()
-            .filter(|c| !Path::new(&c.image_path).exists())
-            .cloned()
+        let endpoint = self.endpoint.clone();
+        let mut extracted: Vec<(usize, CardAsset, [f32; COARSE_LEN], Vec<u8>)> =
+            Vec::with_capacity(cards.len());
+
+        let mut stream = stream::iter(cards.clone().into_iter().enumerate().map(|(idx, card)| {
+            let client = client.clone();
+            let endpoint = endpoint.clone();
+            async move {
+                let raw = download_card_bytes(&client, &endpoint, &card).await?;
+                let card_for_err = card.clone();
+                let (coarse, fine_full) = tokio::task::spawn_blocking(move || {
+                    extract_feature_from_bytes(&raw).map_err(|e| {
+                        DeckVisionError::with_details(
+                            "asset_cache_invalid",
+                            "A downloaded card-face image is unreadable.",
+                            json!({
+                                "card_face": card_for_err.card_face,
+                                "cause": e.message,
+                            }),
+                        )
+                    })
+                })
+                .await
+                .map_err(|e| {
+                    DeckVisionError::with_details(
+                        "asset_cache_invalid",
+                        "Card feature extraction task failed.",
+                        json!({ "cause": e.to_string() }),
+                    )
+                })??;
+                Ok::<_, DeckVisionError>((idx, card, coarse, fine_full))
+            }
+        }))
+        .buffer_unordered(12);
+
+        while let Some(res) = stream.next().await {
+            extracted.push(res?);
+        }
+        extracted.sort_unstable_by_key(|(idx, _, _, _)| *idx);
+
+        let features: Vec<(CardAsset, [f32; COARSE_LEN], Vec<u8>)> = extracted
+            .into_iter()
+            .map(|(_, card, coarse, fine_full)| (card, coarse, fine_full))
             .collect();
 
-        if !missing.is_empty() {
-            let endpoint = self.endpoint.clone();
-            let results: Vec<Result<(), DeckVisionError>> = stream::iter(missing.into_iter().map(|card| {
-                let client = client.clone();
-                let endpoint = endpoint.clone();
-                async move { download_card_face(&client, &endpoint, &card).await }
-            }))
-            .buffer_unordered(24)
-            .collect()
-            .await;
-
-            for res in results {
-                res?;
-            }
-        }
+        let index = TemplateIndex::from_card_features(features);
+        let bin = index.to_bytes()?;
+        write_atomic(&self.templates_path, &bin).map_err(|e| {
+            DeckVisionError::with_details(
+                "asset_cache_invalid",
+                "Failed to write template index.",
+                json!({ "cause": e.to_string() }),
+            )
+        })?;
+        drop(bin);
 
         let meta_json = serde_json::to_vec_pretty(&cards).map_err(|e| {
             DeckVisionError::with_details(
@@ -249,119 +256,67 @@ impl AssetStore {
             )
         })?;
 
-        let cards_clone = cards.clone();
-        let templates_path = self.templates_path.clone();
-        let index = tokio::task::spawn_blocking(move || build_and_save_index(&cards_clone, &templates_path))
-            .await
-            .map_err(|e| {
-                DeckVisionError::with_details(
-                    "asset_cache_invalid",
-                    "Template build task panicked.",
-                    json!({ "cause": e.to_string() }),
-                )
-            })??;
+        // Remove any legacy raw image directory left over from earlier versions.
+        let legacy_images = self.cache_dir.join("images");
+        if legacy_images.exists() {
+            let _ = std::fs::remove_dir_all(&legacy_images);
+        }
 
         Ok((cards, index))
     }
 
     pub async fn load_or_refresh_template_index(&self) -> Result<TemplateIndex, DeckVisionError> {
-        if !self.metadata_path.exists() {
-            let (_cards, index) = self.refresh().await?;
-            return Ok(index);
-        }
-        let cards = self.load_cards_existing()?;
-        if !self.templates_path.exists() {
+        if self.metadata_path.exists() && self.templates_path.exists() {
+            let cards = self.load_cards_existing()?;
             let templates_path = self.templates_path.clone();
-            return tokio::task::spawn_blocking(move || build_and_save_index(&cards, &templates_path))
-                .await
-                .map_err(|e| {
-                    DeckVisionError::with_details(
-                        "asset_cache_invalid",
-                        "Template build task failed.",
-                        json!({ "cause": e.to_string() }),
-                    )
-                })?;
-        }
-        let templates_path = self.templates_path.clone();
-        tokio::task::spawn_blocking(move || load_or_rebuild_index(&cards, &templates_path))
+            if let Ok(Ok(index)) = tokio::task::spawn_blocking(move || {
+                load_existing_index(&cards, &templates_path)
+            })
             .await
-            .map_err(|e| {
-                DeckVisionError::with_details(
-                    "asset_cache_invalid",
-                    "Template load task failed.",
-                    json!({ "cause": e.to_string() }),
-                )
-            })?
+            {
+                return Ok(index);
+            }
+        }
+        let (_cards, index) = self.refresh().await?;
+        Ok(index)
     }
 
-    pub fn load_template_index_sync(&self) -> Result<TemplateIndex, DeckVisionError> {
-        if !self.metadata_path.exists() {
-            let rt = tokio::runtime::Runtime::new().map_err(|e| {
-                DeckVisionError::with_details(
-                    "asset_fetch_failed",
-                    "Failed to create async runtime.",
-                    json!({ "cause": e.to_string() }),
-                )
-            })?;
-            let (_cards, index) = rt.block_on(self.refresh())?;
-            return Ok(index);
+    pub fn load_cached_template_index_sync(&self) -> Result<TemplateIndex, DeckVisionError> {
+        if !self.metadata_path.exists() || !self.templates_path.exists() {
+            return Err(DeckVisionError::new(
+                "asset_cache_not_ready",
+                "Asset metadata and template cache are not ready.",
+            ));
         }
         let cards = self.load_cards_existing()?;
-        load_or_rebuild_index(&cards, &self.templates_path)
+        load_existing_index(&cards, &self.templates_path)
     }
 }
 
-fn load_or_rebuild_index(
+fn load_existing_index(
     cards: &[CardAsset],
     templates_path: &Path,
 ) -> Result<TemplateIndex, DeckVisionError> {
-    if templates_path.exists()
-        && let Ok(file) = File::open(templates_path)
-        && let Ok(mmap) = unsafe { Mmap::map(&file) }
-        && let Ok(index) = TemplateIndex::from_bytes(&mmap)
-    {
-        let ids_match = index.cards.len() == cards.len()
-            && index.cards.iter().zip(cards).all(|(a, b)| a.id == b.id);
-        if ids_match {
-            return Ok(index);
-        }
-    }
-    build_and_save_index(cards, templates_path)
-}
-
-fn build_and_save_index(
-    cards: &[CardAsset],
-    templates_path: &Path,
-) -> Result<TemplateIndex, DeckVisionError> {
-    let mut items = Vec::with_capacity(cards.len());
-    for card in cards {
-        let bytes = std::fs::read(&card.image_path).map_err(|e| {
-            DeckVisionError::with_details(
-                "asset_cache_invalid",
-                "A cached card-face image is unreadable; refresh assets.",
-                json!({
-                    "card_face": card.card_face,
-                    "path": card.image_path,
-                    "cause": e.to_string(),
-                }),
-            )
-        })?;
-        items.push((card.clone(), bytes));
-    }
-
-    let index = TemplateIndex::build_from_encoded_cards(&items)?;
-    let bin = index.to_bytes()?;
-    write_atomic(templates_path, &bin).map_err(|e| {
+    let bytes = std::fs::read(templates_path).map_err(|e| {
         DeckVisionError::with_details(
             "asset_cache_invalid",
-            "Failed to write template index.",
+            "Template index could not be read.",
             json!({ "cause": e.to_string() }),
         )
     })?;
+    let index = TemplateIndex::from_bytes(&bytes)?;
+    let ids_match = index.cards.len() == cards.len()
+        && index.cards.iter().zip(cards).all(|(a, b)| a.id == b.id);
+    if !ids_match {
+        return Err(DeckVisionError::new(
+            "asset_cache_invalid",
+            "Template index card IDs mismatch.",
+        ));
+    }
     Ok(index)
 }
 
-fn parse_cards(payload: &ApiResponse, kind: CardKind, images_dir: &Path) -> Vec<CardAsset> {
+fn parse_cards(payload: &ApiResponse, kind: CardKind) -> Vec<CardAsset> {
     let mut out = Vec::with_capacity(payload.data.len());
     for item in &payload.data {
         let (Some(id), Some(share_id), Some(card_face)) =
@@ -374,14 +329,13 @@ fn parse_cards(payload: &ApiResponse, kind: CardKind, images_dir: &Path) -> Vec<
             .clone()
             .or_else(|| item.english_name.clone())
             .unwrap_or_else(|| id.to_string());
-        let image_path = images_dir.join(format!("{}.img", safe_filename(card_face)));
         out.push(CardAsset {
             id,
             share_id,
             kind,
             name,
             card_face: card_face.clone(),
-            image_path: image_path.to_string_lossy().into_owned(),
+            image_path: String::new(),
         });
     }
     out
@@ -415,11 +369,11 @@ async fn get_json_with_retry(
     ))
 }
 
-async fn download_card_face(
+async fn download_card_bytes(
     client: &reqwest::Client,
     endpoint: &str,
     card: &CardAsset,
-) -> Result<(), DeckVisionError> {
+) -> Result<Vec<u8>, DeckVisionError> {
     let url = format!("{endpoint}/image/raw/{}", card.card_face);
     let mut last_err = String::new();
     for attempt in 0..3 {
@@ -429,16 +383,7 @@ async fn download_card_face(
         match client.get(&url).send().await {
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok_resp) => match ok_resp.bytes().await {
-                    Ok(bytes) => {
-                        write_atomic(Path::new(&card.image_path), &bytes).map_err(|e| {
-                            DeckVisionError::with_details(
-                                "asset_fetch_failed",
-                                "Failed to write card-face image.",
-                                json!({ "path": card.image_path, "cause": e.to_string() }),
-                            )
-                        })?;
-                        return Ok(());
-                    }
+                    Ok(bytes) => return Ok(bytes.to_vec()),
                     Err(e) => last_err = e.to_string(),
                 },
                 Err(e) => last_err = e.to_string(),

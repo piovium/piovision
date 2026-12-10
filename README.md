@@ -6,8 +6,10 @@ Ultra-fast pure-Rust reimplementation of `deck-vision` for Genius Invokation TCG
 
 `piovision` combines a native Rust + SIMD tech stack with a two-stage algorithmic overhaul to achieve **100x–500x+** speedup over the original Python/OpenCV/NumPy baseline:
 
-1. **Zero-Copy Memory-Mapped Binary Index (`templates.bin`)**
-   - Replaces 132 MB zlib-compressed `templates.npz` with a ~10 MB aligned binary index loaded via `memmap2` in ~14 ms (and cached lock-free in `ArcSwap` for the HTTP server).
+1. **Compact Binary Index (`templates.bin`, ~4.9 MB)**
+   - Deduplicated v2 binary format storing only `8×14×3` zero-mean L2-normalized coarse descriptors (~840 KB) and `35×60×3` fine templates (~4.0 MB), eliminating redundant inner/grayscale copies and raw-image disk caches.
+   - Streaming `assets refresh` downloads, decodes, and extracts card features on the fly without retaining 642 full-resolution images in memory or on disk.
+   - Configured with `mimalloc` (`MIMALLOC_PURGE_DELAY=10`) and bounded `tokio`/`rayon` container thread pools for minimal steady-state RSS.
 2. **Two-Stage Coarse-to-Fine SIMD Matching**
    - **Stage 1 (Coarse Filter)**: `8×14×3` (336-dim) zero-mean L2-normalized inner-card descriptor (~840 KB total for 642 cards, resident in CPU L2 cache) scanned with 8-wide unrolled FMA dot products to select Top-16 candidates.
    - **Stage 2 (Fine Verification)**: Weighted `u8` L1 SAD (`35×60` inner RGB, full RGB, and BT.601 grayscale) + coarse ZNCC evaluated only on the Top-16 candidates, with dynamic early-exit on crop variants (`score >= 0.86 && margin >= 0.05`).

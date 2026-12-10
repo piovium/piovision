@@ -16,7 +16,8 @@ RUN apt-get update \
     && mkdir -p /var/cache/piovision \
     && chown -R piovision:piovision /var/cache/piovision
 
-ENV PIOVISION_CACHE_DIR=/var/cache/piovision
+ENV PIOVISION_CACHE_DIR=/var/cache/piovision \
+    MIMALLOC_PURGE_DELAY=10
 
 COPY --from=builder /app/target/release/piovision /usr/local/bin/piovision
 

@@ -1,10 +1,11 @@
 use fast_image_resize::{FilterType, ResizeAlg, Resizer};
 
 use crate::detect::CardCandidate;
-use crate::image_io::{RgbImage, resize_rgb_cropped_into, resize_rgb_into, rgb_to_gray_bt601};
+use crate::image_io::{RgbImage, resize_rgb_cropped_into};
 use crate::index::{
-    COARSE_H, COARSE_LEN, COARSE_W, CardAsset, CardKind, FINE_GRAY_LEN, FINE_H, FINE_RGB_LEN,
-    FINE_W, INNER_MARGIN, TemplateIndex, compute_inner_crop_bounds, normalize_coarse_descriptor,
+    COARSE_LEN, CardAsset, CardKind, FINE_H, FINE_INNER_PIXELS, FINE_INNER_RGB_LEN, FINE_INNER_X0,
+    FINE_INNER_X1, FINE_INNER_Y0, FINE_INNER_Y1, FINE_RGB_LEN, FINE_W, TemplateIndex,
+    extract_coarse_from_fine_full,
 };
 
 const COARSE_TOP_K: usize = 16;
@@ -26,8 +27,6 @@ pub struct MatchScratch {
     pub coarse_vec: [f32; COARSE_LEN],
     pub coarse_rgb: [u8; COARSE_LEN],
     pub fine_full: Vec<u8>,
-    pub fine_inner: Vec<u8>,
-    pub fine_inner_gray: Vec<u8>,
     pub coarse_scores: Vec<(f32, usize)>,
 }
 
@@ -38,8 +37,6 @@ impl MatchScratch {
             coarse_vec: [0.0; COARSE_LEN],
             coarse_rgb: [0; COARSE_LEN],
             fine_full: vec![0; FINE_RGB_LEN],
-            fine_inner: vec![0; FINE_RGB_LEN],
-            fine_inner_gray: vec![0; FINE_GRAY_LEN],
             coarse_scores: Vec::with_capacity(1024),
         }
     }
@@ -77,12 +74,11 @@ pub fn dot_336(a: &[f32], b: &[f32]) -> f32 {
     (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7)
 }
 
-/// Sum of absolute differences over equal-length byte slices, chunked for SIMD auto-vectorization (uabdl / psadbw).
+/// Sum of absolute differences over equal-length byte slices, chunked for SIMD auto-vectorization.
 #[inline]
 pub fn sum_abs_diff_u8(a: &[u8], b: &[u8]) -> u64 {
     debug_assert_eq!(a.len(), b.len());
     let mut total = 0u64;
-    // Process in 256-byte chunks so intermediate u16/u32 sums never overflow and stay in vector registers.
     for (ca, cb) in a.chunks(256).zip(b.chunks(256)) {
         let mut partial = 0u32;
         for (&x, &y) in ca.iter().zip(cb.iter()) {
@@ -91,6 +87,43 @@ pub fn sum_abs_diff_u8(a: &[u8], b: &[u8]) -> u64 {
         total += partial as u64;
     }
     total
+}
+
+/// Computes inner-region RGB SAD and BT.601 luma SAD directly from two 35x60 RGB templates
+/// without storing separate inner_rgb or inner_gray arrays.
+#[inline]
+fn inner_rgb_and_gray_sad(a_full: &[u8], b_full: &[u8]) -> (u64, u64) {
+    debug_assert_eq!(a_full.len(), FINE_RGB_LEN);
+    debug_assert_eq!(b_full.len(), FINE_RGB_LEN);
+    let stride = (FINE_W as usize) * 3;
+    let x_start = FINE_INNER_X0 * 3;
+    let x_end = FINE_INNER_X1 * 3;
+
+    let mut rgb_sad = 0u64;
+    let mut gray_sad = 0u64;
+
+    for y in FINE_INNER_Y0..FINE_INNER_Y1 {
+        let row_off = y * stride;
+        let ra = &a_full[row_off + x_start..row_off + x_end];
+        let rb = &b_full[row_off + x_start..row_off + x_end];
+
+        let mut row_rgb = 0u32;
+        let mut row_gray = 0u32;
+        for (pa, pb) in ra.chunks_exact(3).zip(rb.chunks_exact(3)) {
+            let dr = (pa[0] as i32 - pb[0] as i32).unsigned_abs();
+            let dg = (pa[1] as i32 - pb[1] as i32).unsigned_abs();
+            let db = (pa[2] as i32 - pb[2] as i32).unsigned_abs();
+            row_rgb += dr + dg + db;
+
+            let la = (77 * (pa[0] as i32) + 150 * (pa[1] as i32) + 29 * (pa[2] as i32) + 128) >> 8;
+            let lb = (77 * (pb[0] as i32) + 150 * (pb[1] as i32) + 29 * (pb[2] as i32) + 128) >> 8;
+            row_gray += (la - lb).unsigned_abs();
+        }
+        rgb_sad += row_rgb as u64;
+        gray_sad += row_gray as u64;
+    }
+
+    (rgb_sad, gray_sad)
 }
 
 #[inline]
@@ -127,36 +160,25 @@ pub fn match_candidate_variant(
         return None;
     }
 
-    let alg = ResizeAlg::Convolution(FilterType::Bilinear);
-
-    // 1. Compute inner crop and extract Stage 1 coarse descriptor (8x14x3 = 336 f32).
-    let (ix_off, iy_off, iw, ih) = compute_inner_crop_bounds(cw, ch, INNER_MARGIN);
-    let inner_x = cx + ix_off;
-    let inner_y = cy + iy_off;
-
+    // 1. Single resize of candidate crop to 35x60 fine template, then derive 8x14 coarse descriptor.
     resize_rgb_cropped_into(
         &mut scratch.resizer,
         image,
-        inner_x,
-        inner_y,
-        iw,
-        ih,
+        cx,
+        cy,
+        cw,
+        ch,
         FINE_W,
         FINE_H,
-        &mut scratch.fine_inner,
-        alg,
+        &mut scratch.fine_full,
+        ResizeAlg::Convolution(FilterType::Bilinear),
     );
-    resize_rgb_into(
+    extract_coarse_from_fine_full(
         &mut scratch.resizer,
-        &scratch.fine_inner,
-        FINE_W,
-        FINE_H,
-        COARSE_W,
-        COARSE_H,
+        &scratch.fine_full,
         &mut scratch.coarse_rgb,
-        alg,
+        &mut scratch.coarse_vec,
     );
-    normalize_coarse_descriptor(&scratch.coarse_rgb, &mut scratch.coarse_vec);
 
     // Stage 1: scan all cards in L2-cache-resident coarse_inner.
     scratch.coarse_scores.clear();
@@ -173,22 +195,9 @@ pub fn match_candidate_variant(
     }
 
     // 2. Stage 2: Fine verification on Top-K only.
-    resize_rgb_cropped_into(
-        &mut scratch.resizer,
-        image,
-        cx,
-        cy,
-        cw,
-        ch,
-        FINE_W,
-        FINE_H,
-        &mut scratch.fine_full,
-        alg,
-    );
-    rgb_to_gray_bt601(&scratch.fine_inner, &mut scratch.fine_inner_gray);
-
-    let inv_rgb_denom = 1.0f32 / ((FINE_RGB_LEN as f32) * 255.0);
-    let inv_gray_denom = 1.0f32 / ((FINE_GRAY_LEN as f32) * 255.0);
+    let inv_full_denom = 1.0f32 / ((FINE_RGB_LEN as f32) * 255.0);
+    let inv_inner_rgb_denom = 1.0f32 / ((FINE_INNER_RGB_LEN as f32) * 255.0);
+    let inv_inner_gray_denom = 1.0f32 / ((FINE_INNER_PIXELS as f32) * 255.0);
 
     let mut best_score = -1.0f32;
     let mut second_score = -1.0f32;
@@ -196,24 +205,14 @@ pub fn match_candidate_variant(
 
     for &(coarse_zncc, card_idx) in &scratch.coarse_scores[..k] {
         let rgb_off = card_idx * FINE_RGB_LEN;
-        let gray_off = card_idx * FINE_GRAY_LEN;
+        let tmpl_full = &index.fine_full_rgb[rgb_off..rgb_off + FINE_RGB_LEN];
 
-        let inner_sad = sum_abs_diff_u8(
-            &scratch.fine_inner,
-            &index.fine_inner_rgb[rgb_off..rgb_off + FINE_RGB_LEN],
-        );
-        let full_sad = sum_abs_diff_u8(
-            &scratch.fine_full,
-            &index.fine_full_rgb[rgb_off..rgb_off + FINE_RGB_LEN],
-        );
-        let gray_sad = sum_abs_diff_u8(
-            &scratch.fine_inner_gray,
-            &index.fine_inner_gray[gray_off..gray_off + FINE_GRAY_LEN],
-        );
+        let full_sad = sum_abs_diff_u8(&scratch.fine_full, tmpl_full);
+        let (inner_sad, gray_sad) = inner_rgb_and_gray_sad(&scratch.fine_full, tmpl_full);
 
-        let inner_l1 = 1.0f32 - (inner_sad as f32) * inv_rgb_denom;
-        let full_l1 = 1.0f32 - (full_sad as f32) * inv_rgb_denom;
-        let gray_l1 = 1.0f32 - (gray_sad as f32) * inv_gray_denom;
+        let inner_l1 = 1.0f32 - (inner_sad as f32) * inv_inner_rgb_denom;
+        let full_l1 = 1.0f32 - (full_sad as f32) * inv_full_denom;
+        let gray_l1 = 1.0f32 - (gray_sad as f32) * inv_inner_gray_denom;
         let zncc = coarse_zncc.clamp(0.0, 1.0);
 
         let score = inner_l1 * 0.45 + full_l1 * 0.25 + gray_l1 * 0.20 + zncc * 0.10;
