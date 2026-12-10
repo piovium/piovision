@@ -17,9 +17,17 @@ use sha1::{Digest, Sha1};
 use tokio::sync::Mutex;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const WORKER_JS: &str = include_str!("../web/worker.js");
+#[cfg(has_wasm_bundle)]
+const WASM_JS: &str = include_str!("../web/pkg/piovision_wasm.js");
+#[cfg(has_wasm_bundle)]
+const WASM_BG: &[u8] = include_bytes!("../web/pkg/piovision_wasm_bg.wasm");
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0071E3"/><stop offset="100%" stop-color="#5E5CE6"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><rect x="14" y="12" width="24" height="36" rx="5" fill="none" stroke="#fff" stroke-width="3.5"/><path d="M26 20h18a5 5 0 0 1 5 5v22a5 5 0 0 1-5 5H27" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/></svg>"##;
 
 const HTML_CACHE_CONTROL: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
+const WORKER_CACHE_CONTROL: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
+const WASM_CACHE_CONTROL: &str = "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=604800";
+const TEMPLATES_CACHE_CONTROL: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800";
 const FAVICON_CACHE_CONTROL: &str = "public, max-age=604800, s-maxage=2592000, immutable";
 const ASSETS_INFO_CACHE_CONTROL: &str = "public, max-age=10, s-maxage=30, stale-while-revalidate=60";
 const NO_STORE_CACHE_CONTROL: &str = "no-store";
@@ -44,6 +52,23 @@ fn index_etag() -> &'static str {
 fn favicon_etag() -> &'static str {
     static ETAG: OnceLock<String> = OnceLock::new();
     ETAG.get_or_init(|| compute_etag(FAVICON_SVG.as_bytes()))
+}
+
+fn worker_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| compute_etag(WORKER_JS.as_bytes()))
+}
+
+#[cfg(has_wasm_bundle)]
+fn wasm_js_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| compute_etag(WASM_JS.as_bytes()))
+}
+
+#[cfg(has_wasm_bundle)]
+fn wasm_bg_etag() -> &'static str {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    ETAG.get_or_init(|| compute_etag(WASM_BG))
 }
 
 fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
@@ -87,6 +112,7 @@ pub fn read_max_upload_bytes() -> usize {
 pub struct AppState {
     pub settings: ServerSettings,
     pub index: Arc<ArcSwap<Option<Arc<TemplateIndex>>>>,
+    pub templates_etag: Arc<ArcSwap<Option<String>>>,
     pub asset_lock: Arc<Mutex<()>>,
 }
 
@@ -161,6 +187,7 @@ fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
     let state = AppState {
         settings: settings.clone(),
         index: Arc::new(ArcSwap::from_pointee(initial_index)),
+        templates_etag: Arc::new(ArcSwap::from_pointee(None)),
         asset_lock: Arc::new(Mutex::new(())),
     };
 
@@ -170,11 +197,15 @@ fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
 
     Router::new()
         .route("/", get(index_page))
+        .route("/worker.js", get(worker_js))
+        .route("/pkg/piovision_wasm.js", get(wasm_js))
+        .route("/pkg/piovision_wasm_bg.wasm", get(wasm_bg))
         .route("/favicon.svg", get(favicon_svg))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/assets", get(assets_info))
         .route("/v1/assets/refresh", post(assets_refresh))
+        .route("/v1/templates.bin", get(templates_bin))
         .route(
             "/v1/recognize",
             post(recognize_handler)
@@ -195,8 +226,8 @@ fn serve_cached_asset(
     req_headers: &HeaderMap,
     content_type: &'static str,
     cache_control: &'static str,
-    etag: &'static str,
-    body: &'static str,
+    etag: &str,
+    body: impl Into<axum::body::Body>,
 ) -> Response {
     let etag_val = HeaderValue::from_str(etag).expect("valid etag header");
     let cc_val = HeaderValue::from_static(cache_control);
@@ -222,7 +253,7 @@ fn serve_cached_asset(
             (header::ETAG, etag_val),
             (header::VARY, vary_val),
         ],
-        body,
+        body.into(),
     )
         .into_response()
 }
@@ -237,6 +268,52 @@ async fn index_page(headers: HeaderMap) -> Response {
     )
 }
 
+async fn worker_js(headers: HeaderMap) -> Response {
+    serve_cached_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        WORKER_CACHE_CONTROL,
+        worker_etag(),
+        WORKER_JS,
+    )
+}
+
+async fn wasm_js(headers: HeaderMap) -> Response {
+    #[cfg(has_wasm_bundle)]
+    {
+        serve_cached_asset(
+            &headers,
+            "application/javascript; charset=utf-8",
+            WASM_CACHE_CONTROL,
+            wasm_js_etag(),
+            WASM_JS,
+        )
+    }
+    #[cfg(not(has_wasm_bundle))]
+    {
+        let _ = headers;
+        (StatusCode::NOT_FOUND, "WASM bundle not built").into_response()
+    }
+}
+
+async fn wasm_bg(headers: HeaderMap) -> Response {
+    #[cfg(has_wasm_bundle)]
+    {
+        serve_cached_asset(
+            &headers,
+            "application/wasm",
+            WASM_CACHE_CONTROL,
+            wasm_bg_etag(),
+            WASM_BG,
+        )
+    }
+    #[cfg(not(has_wasm_bundle))]
+    {
+        let _ = headers;
+        (StatusCode::NOT_FOUND, "WASM bundle not built").into_response()
+    }
+}
+
 async fn favicon_svg(headers: HeaderMap) -> Response {
     serve_cached_asset(
         &headers,
@@ -244,6 +321,66 @@ async fn favicon_svg(headers: HeaderMap) -> Response {
         FAVICON_CACHE_CONTROL,
         favicon_etag(),
         FAVICON_SVG,
+    )
+}
+
+async fn templates_bin(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let index = match ensure_index_loaded(&state).await {
+        Ok(idx) => idx,
+        Err(err) => return error_response(err),
+    };
+
+    if let Some(etag) = state.templates_etag.load().as_ref()
+        && if_none_match_hits(&headers, etag)
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (
+                    header::ETAG,
+                    HeaderValue::from_str(etag).expect("valid etag header"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(TEMPLATES_CACHE_CONTROL),
+                ),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+        )
+            .into_response();
+    }
+
+    let templates_path = state.settings.store().templates_path;
+    let bytes = match tokio::task::spawn_blocking(move || {
+        if templates_path.exists()
+            && let Ok(disk) = std::fs::read(&templates_path)
+        {
+            return Ok(disk);
+        }
+        index.to_bytes()
+    })
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => return error_response(err),
+        Err(e) => {
+            return error_response(DeckVisionError::with_details(
+                "internal_server_error",
+                "Failed to load template binary.",
+                json!({ "cause": e.to_string() }),
+            ));
+        }
+    };
+
+    let etag = compute_etag(&bytes);
+    state.templates_etag.store(Arc::new(Some(etag.clone())));
+
+    serve_cached_asset(
+        &headers,
+        "application/octet-stream",
+        TEMPLATES_CACHE_CONTROL,
+        &etag,
+        bytes,
     )
 }
 
@@ -312,6 +449,7 @@ async fn assets_refresh(State(state): State<AppState>) -> Response {
     match store.refresh().await {
         Ok((cards, idx)) => {
             state.index.store(Arc::new(Some(Arc::new(idx))));
+            state.templates_etag.store(Arc::new(None));
             let info = store.info();
             no_store_json(
                 StatusCode::OK,
@@ -544,6 +682,22 @@ mod tests {
                 .contains("immutable")
         );
 
+        let res_worker = app
+            .clone()
+            .oneshot(Request::get("/worker.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res_worker.status(), StatusCode::OK);
+        assert!(
+            res_worker
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
+
         let res = app
             .clone()
             .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
@@ -624,6 +778,7 @@ mod tests {
                 max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             },
             index: Arc::new(ArcSwap::from_pointee(Some(index))),
+            templates_etag: Arc::new(ArcSwap::from_pointee(None)),
             asset_lock: Arc::new(Mutex::new(())),
         };
         let app_with_idx = Router::new()
@@ -723,11 +878,50 @@ mod tests {
                 max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             },
             index: Arc::new(ArcSwap::from_pointee(Some(index))),
+            templates_etag: Arc::new(ArcSwap::from_pointee(None)),
             asset_lock: Arc::new(Mutex::new(())),
         };
         let app = Router::new()
             .route("/v1/recognize", post(recognize_handler))
+            .route("/v1/templates.bin", get(templates_bin))
             .with_state(state);
+
+        let t_res = app
+            .clone()
+            .oneshot(Request::get("/v1/templates.bin").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(t_res.status(), StatusCode::OK);
+        assert!(
+            t_res
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("s-maxage=86400")
+        );
+        let t_etag = t_res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let t_bytes = t_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(t_bytes.starts_with(b"PIOV"));
+
+        let t_304 = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/templates.bin")
+                    .header(header::IF_NONE_MATCH, &t_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t_304.status(), StatusCode::NOT_MODIFIED);
 
         let boundary = "BOUNDARY_DETAILS";
         let png = piovision_core::image_io::encode_png_bytes(&canvas);

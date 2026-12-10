@@ -845,7 +845,9 @@
         modeAll: "全部 30 张",
         timingTitle: "引擎耗时详情",
         statusLoading: "加载中…",
-        statusReady: (n) => `已就绪 · ${n} 张卡`,
+        statusLoadingWasm: "正在加载本地 WASM…",
+        statusReadyWasm: (n) => `本地 WASM · ${n} 张卡`,
+        statusReadyServer: (n) => `云端模式 · ${n} 张卡`,
         statusWarming: "正在预热卡库…",
         statusError: "卡库不可用",
         recognitionFailed: "识别失败，请更换更清晰完整的截图重试。",
@@ -888,7 +890,9 @@
         modeAll: "All 30",
         timingTitle: "Recognition Latency",
         statusLoading: "Loading…",
-        statusReady: (n) => `Ready · ${n} cards`,
+        statusLoadingWasm: "Loading local WASM…",
+        statusReadyWasm: (n) => `Local WASM · ${n} cards`,
+        statusReadyServer: (n) => `Server mode · ${n} cards`,
         statusWarming: "Warming cache…",
         statusError: "Cache offline",
         recognitionFailed: "Recognition failed.",
@@ -935,6 +939,12 @@
     let copyTimer = null;
     let copyJsonTimer = null;
 
+    let worker = null;
+    let wasmState = "idle"; // "idle" | "loading" | "ready" | "unavailable"
+    let wasmInitPromise = null;
+    let nextJobId = 1;
+    const pendingJobs = new Map();
+
     const $ = (id) => document.getElementById(id);
     const dropzone = $("dropzone");
     const fileInput = $("fileInput");
@@ -962,7 +972,13 @@
       const text = $("statusText");
       if (lastStatus.state === "ready") {
         dot.className = "status-dot ready";
-        text.textContent = copy.statusReady(lastStatus.total);
+        text.textContent =
+          wasmState === "ready"
+            ? copy.statusReadyWasm(lastStatus.total)
+            : copy.statusReadyServer(lastStatus.total);
+      } else if (lastStatus.state === "loading_wasm") {
+        dot.className = "status-dot";
+        text.textContent = copy.statusLoadingWasm;
       } else if (lastStatus.state === "warming") {
         dot.className = "status-dot";
         text.textContent = copy.statusWarming;
@@ -1008,6 +1024,66 @@
       }
     }
 
+    function initWasmWorker(endpoint) {
+      if (wasmInitPromise) return wasmInitPromise;
+      if (typeof Worker === "undefined" || typeof WebAssembly === "undefined") {
+        wasmState = "unavailable";
+        renderStatusPill();
+        return Promise.resolve(false);
+      }
+
+      wasmState = "loading";
+      lastStatus = { state: "loading_wasm", total: lastStatus.total };
+      renderStatusPill();
+
+      wasmInitPromise = new Promise((resolve) => {
+        try {
+          worker = new Worker("/worker.js", { type: "module" });
+          worker.onmessage = (event) => {
+            const msg = event.data;
+            if (!msg) return;
+            if (msg.type === "ready") {
+              wasmState = "ready";
+              lastStatus = { state: "ready", total: msg.cards || lastStatus.total };
+              renderStatusPill();
+              resolve(true);
+            } else if (msg.type === "init_error") {
+              wasmState = "unavailable";
+              lastStatus = { state: "ready", total: lastStatus.total };
+              renderStatusPill();
+              resolve(false);
+            } else if (msg.type === "result") {
+              const job = pendingJobs.get(msg.id);
+              if (job) {
+                pendingJobs.delete(msg.id);
+                if (msg.ok) job.resolve(msg.data);
+                else job.reject(msg.error);
+              }
+            }
+          };
+          worker.onerror = () => {
+            if (wasmState === "loading") {
+              wasmState = "unavailable";
+              lastStatus = { state: "ready", total: lastStatus.total };
+              renderStatusPill();
+              resolve(false);
+            }
+            for (const job of pendingJobs.values()) {
+              job.reject({ isNetworkError: true, message: "WASM worker crashed" });
+            }
+            pendingJobs.clear();
+          };
+          worker.postMessage({ type: "init", endpoint });
+        } catch {
+          wasmState = "unavailable";
+          lastStatus = { state: "ready", total: lastStatus.total };
+          renderStatusPill();
+          resolve(false);
+        }
+      });
+      return wasmInitPromise;
+    }
+
     async function refreshStatus() {
       try {
         const res = await fetch("/readyz");
@@ -1016,6 +1092,7 @@
           const total = (data.characters || 0) + (data.actions || 0);
           lastStatus = { state: "ready", total };
           renderStatusPill();
+          initWasmWorker(data.endpoint || "https://static-data.piovium.org/api/v5");
           return true;
         }
         lastStatus = { state: "warming", total: 0 };
@@ -1173,11 +1250,40 @@
       $("results").classList.add("visible");
     }
 
+    async function recognizeInWasm(file) {
+      const buffer = await file.arrayBuffer();
+      const id = nextJobId++;
+      return new Promise((resolve, reject) => {
+        pendingJobs.set(id, { resolve, reject });
+        worker.postMessage({ type: "recognize", id, buffer }, [buffer]);
+      });
+    }
+
     async function submitFile(file) {
       if (!file) return;
       setPreview(file);
       showLoading(true);
       $("results").classList.remove("visible");
+
+      if (wasmState === "loading" && wasmInitPromise) {
+        await wasmInitPromise;
+      }
+
+      if (wasmState === "ready" && worker) {
+        try {
+          const data = await recognizeInWasm(file);
+          showLoading(false);
+          renderResults(data);
+          return;
+        } catch (err) {
+          showLoading(false);
+          if (err && err.error && err.error !== "wasm_not_ready") {
+            showError(err);
+            return;
+          }
+          // Fall through to server recognition only if worker itself failed
+        }
+      }
 
       const form = new FormData();
       form.append("image", file, file.name || "deck.png");

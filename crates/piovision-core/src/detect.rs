@@ -1,4 +1,5 @@
 use fast_image_resize::{FilterType, ResizeAlg, Resizer};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::image_io::{RgbImage, resize_rgb_into, rgb_to_gray_bt601};
@@ -507,8 +508,14 @@ pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
         tasks.push((ed, true, CandidateSource::Contour));
     }
 
+    #[cfg(feature = "parallel")]
     let per_mask: Vec<(CandidateSource, Vec<(i32, i32, i32, i32)>)> = tasks
         .into_par_iter()
+        .map(|(mask, conn8, src)| (src, extract_cc_boxes(mask, w, h, conn8)))
+        .collect();
+    #[cfg(not(feature = "parallel"))]
+    let per_mask: Vec<(CandidateSource, Vec<(i32, i32, i32, i32)>)> = tasks
+        .into_iter()
         .map(|(mask, conn8, src)| (src, extract_cc_boxes(mask, w, h, conn8)))
         .collect();
 

@@ -1,4 +1,5 @@
 /target
+/crates/piovision/web/pkg/
 .DS_Store
 *.swp
 .env

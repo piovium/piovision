@@ -91,7 +91,7 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, DeckVisionError> {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         let orientation = parse_jpeg_exif_orientation(bytes).unwrap_or(1);
         let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-        let mut decoder = JpegDecoder::new_with_options(bytes, options);
+        let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options);
         if let Ok(pixels) = decoder.decode()
             && let Some((w, h)) = decoder.dimensions()
         {

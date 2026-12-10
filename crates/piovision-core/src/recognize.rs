@@ -1,8 +1,8 @@
-use std::time::Instant;
-
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use web_time::Instant;
 
 use crate::detect::{
     CandidateSource, CardCandidate, detect_card_candidates_fallback, detect_card_candidates_fast,
@@ -178,13 +178,24 @@ fn match_candidates_parallel(
     candidates: &[CardCandidate],
     index: &TemplateIndex,
 ) -> Vec<MatchResult> {
-    candidates
-        .par_iter()
-        .map_init(MatchScratch::new, |scratch, &cand| {
-            match_candidate(image, cand, index, scratch)
-        })
-        .flatten()
-        .collect()
+    #[cfg(feature = "parallel")]
+    {
+        candidates
+            .par_iter()
+            .map_init(MatchScratch::new, |scratch, &cand| {
+                match_candidate(image, cand, index, scratch)
+            })
+            .flatten()
+            .collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mut scratch = MatchScratch::new();
+        candidates
+            .iter()
+            .filter_map(|&cand| match_candidate(image, cand, index, &mut scratch))
+            .collect()
+    }
 }
 
 pub fn expand_grid_matches(
@@ -211,6 +222,7 @@ pub fn expand_grid_matches(
         return raw_matches;
     }
 
+    #[cfg(feature = "parallel")]
     let additions: Vec<MatchResult> = missing_cells
         .par_iter()
         .map_init(MatchScratch::new, |scratch, &cand| {
@@ -218,6 +230,14 @@ pub fn expand_grid_matches(
         })
         .flatten()
         .collect();
+    #[cfg(not(feature = "parallel"))]
+    let additions: Vec<MatchResult> = {
+        let mut scratch = MatchScratch::new();
+        missing_cells
+            .iter()
+            .filter_map(|&cand| match_candidate_with_jitter(image, cand, index, &mut scratch))
+            .collect()
+    };
 
     let mut out = raw_matches;
     out.extend(additions);

@@ -1,17 +1,22 @@
 [tools]
 rust = "1.100.1"
+"aqua:wasm-bindgen/wasm-pack" = "0.15.1"
+
+[tasks.build-wasm]
+run = "RUSTFLAGS='-C target-feature=+simd128' wasm-pack build crates/piovision-wasm --release --target web --out-dir ../piovision/web/pkg"
 
 [tasks.build]
-run = "cargo build --release"
+depends = ["build-wasm"]
+run = "cargo build --release --bin piovision"
 
 [tasks.test]
 run = "cargo test --workspace --release"
 
 [tasks.refresh]
-run = "cargo run --release -- assets refresh"
+run = "cargo run --release --bin piovision -- assets refresh"
 
 [tasks.bench]
-run = "cargo run --release -- bench examples/deck_img_*.png examples/deck_img_*.jpg --runs 10"
+run = "cargo run --release --bin piovision -- bench examples/deck_img_*.png examples/deck_img_*.jpg --runs 10"
 
 [tasks.serve]
-run = "cargo run --release -- serve --host 127.0.0.1 --port 8000"
+run = "cargo run --release --bin piovision -- serve --host 127.0.0.1 --port 8000"

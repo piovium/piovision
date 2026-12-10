@@ -2,6 +2,7 @@ use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -141,6 +142,7 @@ pub fn extract_feature_from_bytes(
 
 impl TemplateIndex {
     pub fn build_from_images(items: &[(CardAsset, RgbImage)]) -> Self {
+        #[cfg(feature = "parallel")]
         let features: Vec<_> = items
             .par_iter()
             .map_init(Resizer::new, |resizer, (card, img)| {
@@ -148,6 +150,17 @@ impl TemplateIndex {
                 (card.clone(), coarse, fine_full)
             })
             .collect();
+        #[cfg(not(feature = "parallel"))]
+        let features: Vec<_> = {
+            let mut resizer = Resizer::new();
+            items
+                .iter()
+                .map(|(card, img)| {
+                    let (coarse, fine_full) = extract_card_feature(&mut resizer, img);
+                    (card.clone(), coarse, fine_full)
+                })
+                .collect()
+        };
         Self::from_card_features(features)
     }
 
@@ -246,24 +259,35 @@ impl TemplateIndex {
     pub fn build_from_encoded_cards(
         items: &[(CardAsset, Vec<u8>)],
     ) -> Result<Self, DeckVisionError> {
+        let map_card = |resizer: &mut Resizer, (card, bytes): &(CardAsset, Vec<u8>)| {
+            let img = decode_image_bytes(bytes).map_err(|e| {
+                DeckVisionError::with_details(
+                    "asset_cache_invalid",
+                    "A cached card-face image is unreadable; refresh assets.",
+                    json!({
+                        "card_face": card.card_face,
+                        "path": card.image_path,
+                        "cause": e.message,
+                    }),
+                )
+            })?;
+            let (coarse, fine_full) = extract_card_feature(resizer, &img);
+            Ok((card.clone(), coarse, fine_full))
+        };
+
+        #[cfg(feature = "parallel")]
         let features: Vec<(CardAsset, [f32; COARSE_LEN], Vec<u8>)> = items
             .par_iter()
-            .map_init(Resizer::new, |resizer, (card, bytes)| {
-                let img = decode_image_bytes(bytes).map_err(|e| {
-                    DeckVisionError::with_details(
-                        "asset_cache_invalid",
-                        "A cached card-face image is unreadable; refresh assets.",
-                        json!({
-                            "card_face": card.card_face,
-                            "path": card.image_path,
-                            "cause": e.message,
-                        }),
-                    )
-                })?;
-                let (coarse, fine_full) = extract_card_feature(resizer, &img);
-                Ok((card.clone(), coarse, fine_full))
-            })
+            .map_init(Resizer::new, |resizer, item| map_card(resizer, item))
             .collect::<Result<Vec<_>, DeckVisionError>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let features: Vec<(CardAsset, [f32; COARSE_LEN], Vec<u8>)> = {
+            let mut resizer = Resizer::new();
+            items
+                .iter()
+                .map(|item| map_card(&mut resizer, item))
+                .collect::<Result<Vec<_>, DeckVisionError>>()?
+        };
         Ok(Self::from_card_features(features))
     }
 }

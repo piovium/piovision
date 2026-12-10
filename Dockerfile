@@ -1,11 +1,20 @@
 FROM rust:1.100-slim AS builder
 
 WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="$(uname -m)" \
+    && curl -fsSL "https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.1/wasm-pack-v0.15.1-${arch}-unknown-linux-musl.tar.gz" \
+       | tar -xz -C /usr/local/bin --strip-components=1 "wasm-pack-v0.15.1-${arch}-unknown-linux-musl/wasm-pack" \
+    && rustup target add wasm32-unknown-unknown
+
 COPY Cargo.toml Cargo.lock* ./
 COPY data ./data
 COPY crates ./crates
 
-RUN cargo build --release --bin piovision
+RUN RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/piovision-wasm --release --target web --out-dir ../piovision/web/pkg \
+    && cargo build --release --bin piovision
 
 FROM debian:bookworm-slim
 

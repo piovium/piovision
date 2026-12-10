@@ -4,7 +4,7 @@ Ultra-fast pure-Rust reimplementation of `deck-vision` for Genius Invokation TCG
 
 ## Architecture & Performance Optimizations
 
-`piovision` combines a native Rust + SIMD tech stack with a two-stage algorithmic overhaul to achieve **100x–500x+** speedup over the original Python/OpenCV/NumPy baseline:
+`piovision` combines a native Rust + SIMD tech stack with a two-stage algorithmic overhaul to achieve **100x–500x+** speedup over the original Python/OpenCV/NumPy baseline, and ships a browser-side **WebAssembly SIMD128 (`piovision-wasm`) Web Worker** UI so image recognition can run **100% locally in the browser** with zero image uploads:
 
 1. **Compact Binary Index (`templates.bin`, ~4.9 MB)**
    - Deduplicated v2 binary format storing only `8×14×3` zero-mean L2-normalized coarse descriptors (~840 KB) and `35×60×3` fine templates (~4.0 MB), eliminating redundant inner/grayscale copies and raw-image disk caches.
@@ -35,11 +35,12 @@ Ultra-fast pure-Rust reimplementation of `deck-vision` for Genius Invokation TCG
 
 ## Setup with `mise`
 
-Toolchain is pinned in `mise.toml` (`rust = "1.100.1"`):
+Toolchain is pinned in `mise.toml` (`rust = "1.100.1"`, `wasm-pack = "0.15.1"`):
 
 ```sh
 mise trust
-mise run build
+mise exec -- rustup target add wasm32-unknown-unknown
+mise run build      # builds SIMD128 WASM bundle + native binary embedding it
 mise run test
 ```
 
@@ -62,9 +63,11 @@ mise run bench
 mise run serve
 ```
 
-## HTTP API & Apple HIG Web UI
+## HTTP API & Apple HIG WASM Web UI
 
-- `GET /` — built-in single-file Apple HIG web interface (drag-and-drop, `⌘V`/`Ctrl+V` paste, Light/Dark mode, grouped/all-30 card views, and per-stage latency bars), served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, and `Cache-Control: public, max-age=300, s-maxage=3600, stale-while-revalidate=86400`.
+- `GET /` — built-in single-file Apple HIG web interface (drag-and-drop, `⌘V`/`Ctrl+V` paste, Light/Dark mode, bilingual 中文/EN with official card names, grouped/all-30 card views, and per-stage latency bars), served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, and `Cache-Control: public, max-age=300, s-maxage=3600, stale-while-revalidate=86400`.
+- `GET /worker.js`, `GET /pkg/piovision_wasm.js`, `GET /pkg/piovision_wasm_bg.wasm` — browser Web Worker and SIMD128 WASM module running recognition locally in the client (`ETag` + long-lived CDN `Cache-Control`). Falls back transparently to `POST /v1/recognize?details=1` if WASM is unavailable.
+- `GET /v1/templates.bin` — compact v3 template index (~4.8 MB raw) served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, and `Cache-Control: public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800`.
 - `GET /favicon.svg` — immutable SVG app icon (`Cache-Control: public, max-age=604800, s-maxage=2592000, immutable` + `ETag`).
 - `GET /healthz` — process health check (`{"ok": true}`, `Cache-Control: no-store`).
 - `GET /readyz` — `200` when metadata and `templates.bin` are cached, `503` (`asset_cache_not_ready`) otherwise (`Cache-Control: no-store`).
