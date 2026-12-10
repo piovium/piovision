@@ -825,6 +825,7 @@
   <script>
     const I18N = {
       zh: {
+        pageTitle: "Piovision — 七圣召唤卡组识别",
         heroTitle: "七圣召唤卡组识别",
         heroDesc: "上传、拖拽或直接粘贴牌组截图，毫秒级识别 33 张卡牌并生成官方分享码。",
         dropTitle: "拖入牌组分享图",
@@ -843,9 +844,12 @@
         modeGrouped: "合并同名",
         modeAll: "全部 30 张",
         timingTitle: "引擎耗时详情",
+        statusLoading: "加载中…",
         statusReady: (n) => `已就绪 · ${n} 张卡`,
         statusWarming: "正在预热卡库…",
         statusError: "卡库不可用",
+        recognitionFailed: "识别失败，请更换更清晰完整的截图重试。",
+        networkError: "网络请求失败，请检查服务连接。",
         stages: {
           decode_ms: "图像解码",
           detect_ms: "卡框检测",
@@ -864,6 +868,7 @@
         },
       },
       en: {
+        pageTitle: "Piovision — Genius Invokation TCG Scanner",
         heroTitle: "Genius Invokation TCG Scanner",
         heroDesc: "Drop, browse, or paste any deck screenshot to recognize all 33 cards and generate a share code in milliseconds.",
         dropTitle: "Drop a deck screenshot here",
@@ -882,9 +887,12 @@
         modeGrouped: "Grouped",
         modeAll: "All 30",
         timingTitle: "Recognition Latency",
+        statusLoading: "Loading…",
         statusReady: (n) => `Ready · ${n} cards`,
         statusWarming: "Warming cache…",
         statusError: "Cache offline",
+        recognitionFailed: "Recognition failed.",
+        networkError: "Network error while contacting server.",
         stages: {
           decode_ms: "Decode",
           detect_ms: "Detect",
@@ -904,9 +912,25 @@
       },
     };
 
-    let lang = (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+    function readSavedLang() {
+      try {
+        const saved = localStorage.getItem("piovision_lang");
+        if (saved === "zh" || saved === "en") return saved;
+      } catch {}
+      return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+    }
+
+    function saveLang(next) {
+      try {
+        localStorage.setItem("piovision_lang", next);
+      } catch {}
+    }
+
+    let lang = readSavedLang();
     let displayMode = "grouped";
     let lastPayload = null;
+    let lastErrorPayload = null;
+    let lastStatus = { state: "loading", total: 0 };
     let previewObjectUrl = null;
     let copyTimer = null;
     let copyJsonTimer = null;
@@ -925,9 +949,36 @@
       return I18N[lang];
     }
 
+    function cardDisplayName(card) {
+      if (lang === "en" && card.english_name) {
+        return card.english_name;
+      }
+      return card.name || card.english_name || `#${card.id}`;
+    }
+
+    function renderStatusPill() {
+      const copy = t();
+      const dot = $("statusDot");
+      const text = $("statusText");
+      if (lastStatus.state === "ready") {
+        dot.className = "status-dot ready";
+        text.textContent = copy.statusReady(lastStatus.total);
+      } else if (lastStatus.state === "warming") {
+        dot.className = "status-dot";
+        text.textContent = copy.statusWarming;
+      } else if (lastStatus.state === "error") {
+        dot.className = "status-dot error";
+        text.textContent = copy.statusError;
+      } else {
+        dot.className = "status-dot";
+        text.textContent = copy.statusLoading;
+      }
+    }
+
     function applyLanguage() {
       const copy = t();
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      document.title = copy.pageTitle;
       $("langZh").classList.toggle("active", lang === "zh");
       $("langEn").classList.toggle("active", lang === "en");
       $("heroTitle").textContent = copy.heroTitle;
@@ -946,31 +997,33 @@
       $("modeGrouped").textContent = copy.modeGrouped;
       $("modeAll").textContent = copy.modeAll;
       $("timingTitle").textContent = copy.timingTitle;
+      renderStatusPill();
       if (lastPayload) {
+        renderCharacters(lastPayload.character_details || []);
+        renderActionCards();
         renderTiming(lastPayload.timing);
       }
-      refreshStatus();
+      if (lastErrorPayload && $("errorBanner").classList.contains("visible")) {
+        showError(lastErrorPayload);
+      }
     }
 
     async function refreshStatus() {
-      const copy = t();
-      const dot = $("statusDot");
-      const text = $("statusText");
       try {
         const res = await fetch("/readyz");
         const data = await res.json();
         if (res.ok && data.ok) {
           const total = (data.characters || 0) + (data.actions || 0);
-          dot.className = "status-dot ready";
-          text.textContent = copy.statusReady(total);
+          lastStatus = { state: "ready", total };
+          renderStatusPill();
           return true;
         }
-        dot.className = "status-dot";
-        text.textContent = copy.statusWarming;
+        lastStatus = { state: "warming", total: 0 };
+        renderStatusPill();
         return false;
       } catch {
-        dot.className = "status-dot error";
-        text.textContent = copy.statusError;
+        lastStatus = { state: "error", total: 0 };
+        renderStatusPill();
         return false;
       }
     }
@@ -993,19 +1046,26 @@
     function showLoading(on) {
       $("loadingBanner").classList.toggle("visible", on);
       if (on) {
+        lastErrorPayload = null;
         $("errorBanner").classList.remove("visible");
       }
     }
 
     function showError(errPayload) {
+      lastErrorPayload = errPayload;
       const copy = t();
       const code = errPayload && errPayload.error;
-      const msg = (code && copy.errors[code]) || (errPayload && errPayload.message) || "Recognition failed.";
+      const msg =
+        (code && copy.errors[code]) ||
+        (errPayload && errPayload.isNetworkError && copy.networkError) ||
+        (errPayload && errPayload.message) ||
+        copy.recognitionFailed;
       $("errorText").textContent = msg;
       $("errorBanner").classList.add("visible");
     }
 
     function createCardNode(card, count = 1) {
+      const displayName = cardDisplayName(card);
       const item = document.createElement("div");
       item.className = "tcg-card";
 
@@ -1014,7 +1074,7 @@
 
       const img = document.createElement("img");
       img.src = card.image_url;
-      img.alt = card.name;
+      img.alt = displayName;
       img.loading = "lazy";
       img.decoding = "async";
       wrap.appendChild(img);
@@ -1028,12 +1088,20 @@
 
       const name = document.createElement("div");
       name.className = "tcg-name";
-      name.textContent = card.name;
-      name.title = `${card.name} (#${card.id})`;
+      name.textContent = displayName;
+      name.title = `${displayName} (#${card.id})`;
 
       item.appendChild(wrap);
       item.appendChild(name);
       return item;
+    }
+
+    function renderCharacters(list) {
+      const charGrid = $("charGrid");
+      charGrid.innerHTML = "";
+      for (const ch of list) {
+        charGrid.appendChild(createCardNode(ch, 1));
+      }
     }
 
     function renderActionCards() {
@@ -1093,12 +1161,7 @@
       lastPayload = data;
       $("shareCodeText").textContent = data.code;
 
-      const charGrid = $("charGrid");
-      charGrid.innerHTML = "";
-      for (const ch of data.character_details || []) {
-        charGrid.appendChild(createCardNode(ch, 1));
-      }
-
+      renderCharacters(data.character_details || []);
       renderActionCards();
       renderTiming(data.timing);
 
@@ -1133,7 +1196,7 @@
         renderResults(data);
       } catch (err) {
         showLoading(false);
-        showError({ message: err.message || "Network error" });
+        showError({ isNetworkError: true, message: err.message });
       }
     }
 
@@ -1154,8 +1217,8 @@
     }
 
     // Event bindings
-    $("langZh").addEventListener("click", () => { lang = "zh"; applyLanguage(); });
-    $("langEn").addEventListener("click", () => { lang = "en"; applyLanguage(); });
+    $("langZh").addEventListener("click", () => { lang = "zh"; saveLang("zh"); applyLanguage(); });
+    $("langEn").addEventListener("click", () => { lang = "en"; saveLang("en"); applyLanguage(); });
 
     $("modeGrouped").addEventListener("click", () => {
       displayMode = "grouped";

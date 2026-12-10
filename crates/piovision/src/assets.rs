@@ -329,11 +329,17 @@ fn parse_cards(payload: &ApiResponse, kind: CardKind) -> Vec<CardAsset> {
             .clone()
             .or_else(|| item.english_name.clone())
             .unwrap_or_else(|| id.to_string());
+        let english_name = item
+            .english_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.clone());
         out.push(CardAsset {
             id,
             share_id,
             kind,
             name,
+            english_name,
             card_face: card_face.clone(),
             image_path: String::new(),
         });

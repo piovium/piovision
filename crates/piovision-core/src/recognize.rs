@@ -826,6 +826,7 @@ mod tests {
                 share_id: (1 + i) as u16,
                 kind,
                 name: format!("C{i}"),
+                english_name: format!("Card {i}"),
                 card_face: format!("C{i}"),
                 image_path: format!("C{i}.png"),
             };
@@ -870,6 +871,7 @@ mod tests {
             share_id: 1,
             kind: CardKind::Character,
             name: "A".into(),
+            english_name: "A".into(),
             card_face: "A".into(),
             image_path: "A.png".into(),
         };
@@ -886,6 +888,7 @@ mod tests {
             share_id: 1,
             kind: CardKind::Action,
             name: "A".into(),
+            english_name: "A".into(),
             card_face: "A".into(),
             image_path: "A.png".into(),
         };
@@ -936,6 +939,7 @@ mod tests {
             share_id: 1,
             kind: CardKind::Action,
             name: "A".into(),
+            english_name: "A".into(),
             card_face: "A".into(),
             image_path: "A.png".into(),
         };

@@ -128,6 +128,7 @@ impl RecognizeQuery {
 struct CardDetail {
     id: i64,
     name: String,
+    english_name: String,
     card_face: String,
     image_url: String,
 }
@@ -418,9 +419,15 @@ async fn recognize_handler(
                     index.cards.iter().map(|c| (c.id, c)).collect();
                 let to_detail = |id: i64| -> CardDetail {
                     if let Some(card) = by_id.get(&id) {
+                        let english_name = if card.english_name.is_empty() {
+                            card.name.clone()
+                        } else {
+                            card.english_name.clone()
+                        };
                         CardDetail {
                             id,
                             name: card.name.clone(),
+                            english_name,
                             card_face: card.card_face.clone(),
                             image_url: format!("{endpoint}/image/raw/{}", card.card_face),
                         }
@@ -428,6 +435,7 @@ async fn recognize_handler(
                         CardDetail {
                             id,
                             name: id.to_string(),
+                            english_name: id.to_string(),
                             card_face: String::new(),
                             image_url: String::new(),
                         }
@@ -601,6 +609,7 @@ mod tests {
             share_id: 1,
             kind: CardKind::Character,
             name: "A".into(),
+            english_name: "A".into(),
             card_face: "A".into(),
             image_path: "A.png".into(),
         };
@@ -678,6 +687,7 @@ mod tests {
                 share_id: (1 + i) as u16,
                 kind,
                 name: format!("Card {i}"),
+                english_name: format!("EN Card {i}"),
                 card_face: format!("Face_{i}"),
                 image_path: format!("Face_{i}.png"),
             };
@@ -737,6 +747,7 @@ mod tests {
             body["character_details"][0]["image_url"],
             "https://example.test/api/image/raw/Face_0"
         );
+        assert_eq!(body["character_details"][0]["english_name"], "EN Card 0");
         assert!(body["timing"]["total_ms"].as_f64().unwrap() > 0.0);
     }
 }

@@ -28,7 +28,7 @@ pub const FINE_INNER_PIXELS: usize = (FINE_INNER_X1 - FINE_INNER_X0) * (FINE_INN
 pub const FINE_INNER_RGB_LEN: usize = FINE_INNER_PIXELS * 3; // 4350
 
 const INDEX_MAGIC: &[u8; 4] = b"PIOV";
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +43,8 @@ pub struct CardAsset {
     pub share_id: u16,
     pub kind: CardKind,
     pub name: String,
+    #[serde(default)]
+    pub english_name: String,
     pub card_face: String,
     #[serde(default)]
     pub image_path: String,
@@ -277,6 +279,7 @@ mod tests {
             share_id: 1,
             kind: CardKind::Character,
             name: "Ganyu".into(),
+            english_name: "Ganyu".into(),
             card_face: "Ganyu".into(),
             image_path: "Ganyu.png".into(),
         };
