@@ -1,0 +1,14 @@
+services:
+  piovision:
+    build: .
+    image: piovision:latest
+    environment:
+      PIOVISION_CACHE_DIR: /var/cache/piovision
+    volumes:
+      - piovision-cache:/var/cache/piovision
+    ports:
+      - "8000:8000"
+    restart: on-failure
+
+volumes:
+  piovision-cache:

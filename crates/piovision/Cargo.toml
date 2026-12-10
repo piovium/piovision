@@ -1,0 +1,25 @@
+[package]
+name = "piovision"
+version = "0.1.0"
+edition = "2024"
+description = "CLI and HTTP server for ultra-fast GI-TCG deck image recognition."
+
+[dependencies]
+arc-swap = "1.7"
+axum = { version = "0.8", features = ["multipart"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+directories = "6.0"
+futures = "0.3"
+memmap2 = "0.9"
+piovision-core = { path = "../piovision-core" }
+rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+tempfile = "3.15"
+tokio = { version = "1.43", features = ["full"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

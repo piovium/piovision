@@ -1,0 +1,17 @@
+[tools]
+rust = "1.96.1"
+
+[tasks.build]
+run = "cargo build --release"
+
+[tasks.test]
+run = "cargo test --workspace --release"
+
+[tasks.refresh]
+run = "cargo run --release -- assets refresh"
+
+[tasks.bench]
+run = "cargo run --release -- bench examples/deck_img_*.png examples/deck_img_*.jpg --runs 10"
+
+[tasks.serve]
+run = "cargo run --release -- serve --host 127.0.0.1 --port 8000"

@@ -1,0 +1,15 @@
+[package]
+name = "piovision-core"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance SIMD Genius Invokation TCG deck recognition engine."
+
+[dependencies]
+aho-corasick = "1.1"
+base64 = "0.22"
+fast_image_resize = "5.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zune-jpeg = "0.4"

@@ -1,0 +1,91 @@
+# piovision
+
+Ultra-fast pure-Rust reimplementation of `deck-vision` for Genius Invokation TCG (GI-TCG) deck image recognition, share-code generation, and HTTP serving.
+
+## Architecture & Performance Optimizations
+
+`piovision` combines a native Rust + SIMD tech stack with a two-stage algorithmic overhaul to achieve **100x–500x+** speedup over the original Python/OpenCV/NumPy baseline:
+
+1. **Zero-Copy Memory-Mapped Binary Index (`templates.bin`)**
+   - Replaces 132 MB zlib-compressed `templates.npz` with a ~10 MB aligned binary index loaded via `memmap2` in ~14 ms (and cached lock-free in `ArcSwap` for the HTTP server).
+2. **Two-Stage Coarse-to-Fine SIMD Matching**
+   - **Stage 1 (Coarse Filter)**: `8×14×3` (336-dim) zero-mean L2-normalized inner-card descriptor (~840 KB total for 642 cards, resident in CPU L2 cache) scanned with 8-wide unrolled FMA dot products to select Top-16 candidates.
+   - **Stage 2 (Fine Verification)**: Weighted `u8` L1 SAD (`35×60` inner RGB, full RGB, and BT.601 grayscale) + coarse ZNCC evaluated only on the Top-16 candidates, with dynamic early-exit on crop variants (`score >= 0.86 && margin >= 0.05`).
+   - Matching all detected candidates takes **0.7–1.6 ms** per image across 642 cards.
+3. **Adaptive Pixel-Budget Detection & Scanline RLE Connected Components**
+   - Caps detection resolution at ~520K pixels using `fast_image_resize` while preserving full resolution on compact screenshots (`408×696`).
+   - Replaces 18 Canny + contour passes with a single-pass parallel multi-cue mask extractor (`non_white`, `bg_luma_diff` immune to JPEG 4:2:0 chroma subsampling, `sat_mask`, and Sobel edges) + two-pointer Scanline RLE Connected Components.
+   - Grid completion automatically interpolates internal missing rows/columns before outward extension.
+4. **Fast Image I/O & Share-Code Filtering**
+   - Uses `zune-jpeg` (SIMD IDCT + EXIF orientation handling) for JPEGs and `image` for PNG/WebP/BMP, zero-temp-file in-memory HTTP upload handling, and a pre-compiled `AhoCorasick` automaton for `data/block_words.txt`.
+
+## Measured Benchmark (642 Cards, Release Build, 10-Run Average)
+
+| Image | Dimensions | Avg Total | Min Total | Decode | Detect | Match | Grid | Fallback | Status |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
+| `deck_img_3.jpg` | `408×696` | 4.92 ms | 4.67 ms | 0.82 ms | 3.08 ms | 0.74 ms | 0.24 ms | `false` | `MATCH` |
+| `deck_img_5.png` | `1014×517` | 7.04 ms | 6.76 ms | 1.87 ms | 4.15 ms | 0.93 ms | 0.05 ms | `false` | `MATCH` |
+| `deck_img_7.jpg` | `1200×1630` | 11.80 ms | 11.46 ms | 3.60 ms | 7.00 ms | 1.11 ms | 0.05 ms | `false` | `MATCH` |
+| `deck_img_6.jpg` | `1220×2712` | 18.37 ms | 17.35 ms | 9.83 ms | 7.02 ms | 1.44 ms | 0.05 ms | `false` | `MATCH` |
+| `deck_img_1.png` | `1084×1472` | 19.28 ms | 18.39 ms | 10.62 ms | 7.04 ms | 1.54 ms | 0.05 ms | `false` | `MATCH` |
+| `deck_img_2.png` | `1200×1630` | 20.82 ms | 20.34 ms | 12.43 ms | 6.83 ms | 1.49 ms | 0.04 ms | `false` | `MATCH` |
+| `deck_img_4.jpg` | `1080×3387` | 26.64 ms | 25.27 ms | 17.78 ms | 7.57 ms | 1.23 ms | 0.04 ms | `false` | `MATCH` |
+
+## Setup with `mise`
+
+Toolchain is pinned in `mise.toml` (`rust = "1.96.1"`):
+
+```sh
+mise trust
+mise run build
+mise run test
+```
+
+## CLI Usage
+
+```sh
+# Download card metadata & faces concurrently and build templates.bin
+mise exec -- cargo run --release -- assets refresh
+
+# Inspect cache status
+mise exec -- cargo run --release -- assets info
+
+# Recognize an image (share code only, or --json + --timing)
+mise exec -- cargo run --release -- recognize examples/deck_img_5.png --json --timing
+
+# Benchmark across example images
+mise run bench
+
+# Start HTTP server
+mise run serve
+```
+
+## HTTP API & Apple HIG Web UI
+
+- `GET /` — built-in single-file Apple HIG web interface (drag-and-drop, `⌘V`/`Ctrl+V` paste, Light/Dark mode, grouped/all-30 card views, and per-stage latency bars), served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, and `Cache-Control: public, max-age=300, s-maxage=3600, stale-while-revalidate=86400`.
+- `GET /favicon.svg` — immutable SVG app icon (`Cache-Control: public, max-age=604800, s-maxage=2592000, immutable` + `ETag`).
+- `GET /healthz` — process health check (`{"ok": true}`, `Cache-Control: no-store`).
+- `GET /readyz` — `200` when metadata and `templates.bin` are cached, `503` (`asset_cache_not_ready`) otherwise (`Cache-Control: no-store`).
+- `GET /v1/assets` — asset cache status (`Cache-Control: public, max-age=10, s-maxage=30, stale-while-revalidate=60`).
+- `POST /v1/assets/refresh` — concurrently refreshes metadata/images, rebuilds `templates.bin`, and atomically swaps the in-memory index (`no-store`).
+- `POST /v1/recognize` — accepts `multipart/form-data` field `image` in memory (no temp files) and runs recognition on `tokio::task::spawn_blocking` (`no-store`). Pass `?details=1` to include `character_details`, `card_details`, and `timing`.
+
+Environment variables:
+
+- `HOST` / `PORT` (defaults: `127.0.0.1` / `8000`)
+- `ASSETS_API_ENDPOINT` (default: `https://static-data.piovium.org/api/v5`)
+- `PIOVISION_CACHE_DIR` / `DECK_VISION_CACHE_DIR`
+- `DECK_VISION_MAX_UPLOAD_BYTES` (default: `20971520`)
+
+## CDN & Caching Behavior
+
+- `GET /` and `GET /favicon.svg` emit strong `ETag` (`304 Not Modified` on `If-None-Match`), `Vary: Accept-Encoding`, and `s-maxage` / `stale-while-revalidate` / `immutable` directives for edge CDN caching.
+- `/healthz`, `/readyz`, `/v1/recognize`, and `/v1/assets/refresh` send `Cache-Control: no-store`.
+- On cold startup with an empty cache, `serve` warms the card index asynchronously in the background while `/healthz` returns `200` immediately.
+
+## Docker
+
+```sh
+docker build -t piovision .
+docker run --rm -p 8000:8000 -v piovision-cache:/var/cache/piovision piovision
+```
