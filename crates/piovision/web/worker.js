@@ -1,4 +1,4 @@
-import init, { WasmEngine } from "/pkg/piovision_wasm.js";
+import init, { WasmEngine } from "/assets/__WASM_JS_HASH__/piovision_wasm.js";
 
 let engine = null;
 
@@ -8,9 +8,12 @@ self.onmessage = async (event) => {
 
   if (msg.type === "init") {
     try {
+      const templatesUrl = msg.templatesVersion
+        ? `/v1/templates/${encodeURIComponent(msg.templatesVersion)}/templates.bin`
+        : "/v1/templates.bin";
       const [, templatesRes] = await Promise.all([
-        init("/pkg/piovision_wasm_bg.wasm"),
-        fetch("/v1/templates.bin"),
+        init({ module_or_path: "/assets/__WASM_BG_HASH__/piovision_wasm_bg.wasm" }),
+        fetch(templatesUrl),
       ]);
       if (!templatesRes.ok) {
         throw new Error(`templates_fetch_failed:${templatesRes.status}`);

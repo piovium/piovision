@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/assets/__FAVICON_HASH__/favicon.svg" type="image/svg+xml" />
   <title>Piovision — Genius Invokation TCG Deck Recognition</title>
   <style>
     :root {
@@ -1024,7 +1024,7 @@
       }
     }
 
-    function initWasmWorker(endpoint) {
+    function initWasmWorker(endpoint, templatesVersion) {
       if (wasmInitPromise) return wasmInitPromise;
       if (typeof Worker === "undefined" || typeof WebAssembly === "undefined") {
         wasmState = "unavailable";
@@ -1038,7 +1038,7 @@
 
       wasmInitPromise = new Promise((resolve) => {
         try {
-          worker = new Worker("/worker.js", { type: "module" });
+          worker = new Worker("/assets/__WORKER_HASH__/worker.js", { type: "module" });
           worker.onmessage = (event) => {
             const msg = event.data;
             if (!msg) return;
@@ -1073,7 +1073,7 @@
             }
             pendingJobs.clear();
           };
-          worker.postMessage({ type: "init", endpoint });
+          worker.postMessage({ type: "init", endpoint, templatesVersion });
         } catch {
           wasmState = "unavailable";
           lastStatus = { state: "ready", total: lastStatus.total };
@@ -1092,7 +1092,7 @@
           const total = (data.characters || 0) + (data.actions || 0);
           lastStatus = { state: "ready", total };
           renderStatusPill();
-          initWasmWorker(data.endpoint || "https://static-data.piovium.org/api/v5");
+          initWasmWorker(data.endpoint || "https://static-data.piovium.org/api/v5", data.templates_version);
           return true;
         }
         lastStatus = { state: "warming", total: 0 };

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
-use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,51 +24,101 @@ const WASM_JS: &str = include_str!("../web/pkg/piovision_wasm.js");
 const WASM_BG: &[u8] = include_bytes!("../web/pkg/piovision_wasm_bg.wasm");
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0071E3"/><stop offset="100%" stop-color="#5E5CE6"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g)"/><rect x="14" y="12" width="24" height="36" rx="5" fill="none" stroke="#fff" stroke-width="3.5"/><path d="M26 20h18a5 5 0 0 1 5 5v22a5 5 0 0 1-5 5H27" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round"/></svg>"##;
 
-const HTML_CACHE_CONTROL: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
-const WORKER_CACHE_CONTROL: &str = "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400";
-const WASM_CACHE_CONTROL: &str = "public, max-age=86400, s-maxage=2592000, stale-while-revalidate=604800";
-const TEMPLATES_CACHE_CONTROL: &str = "public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800";
-const FAVICON_CACHE_CONTROL: &str = "public, max-age=604800, s-maxage=2592000, immutable";
-const ASSETS_INFO_CACHE_CONTROL: &str = "public, max-age=10, s-maxage=30, stale-while-revalidate=60";
+const REVALIDATE_CACHE_CONTROL: &str = "no-cache";
+const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
-fn compute_etag(bytes: &[u8]) -> String {
+fn compute_hash(bytes: &[u8]) -> String {
     let digest = Sha1::digest(bytes);
-    let mut hex = String::with_capacity(18);
-    hex.push('"');
+    let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
         use std::fmt::Write;
         let _ = write!(hex, "{b:02x}");
     }
-    hex.push('"');
     hex
+}
+
+fn format_etag(hash: &str) -> String {
+    format!("\"{hash}\"")
+}
+
+fn wasm_js_hash() -> &'static str {
+    #[cfg(has_wasm_bundle)]
+    {
+        static HASH: OnceLock<String> = OnceLock::new();
+        HASH.get_or_init(|| compute_hash(WASM_JS.as_bytes()))
+    }
+    #[cfg(not(has_wasm_bundle))]
+    {
+        "unbuilt"
+    }
+}
+
+fn wasm_bg_hash() -> &'static str {
+    #[cfg(has_wasm_bundle)]
+    {
+        static HASH: OnceLock<String> = OnceLock::new();
+        HASH.get_or_init(|| compute_hash(WASM_BG))
+    }
+    #[cfg(not(has_wasm_bundle))]
+    {
+        "unbuilt"
+    }
+}
+
+fn favicon_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| compute_hash(FAVICON_SVG.as_bytes()))
+}
+
+fn rendered_worker_js() -> &'static str {
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    RENDERED.get_or_init(|| {
+        WORKER_JS
+            .replace("__WASM_JS_HASH__", wasm_js_hash())
+            .replace("__WASM_BG_HASH__", wasm_bg_hash())
+    })
+}
+
+fn worker_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| compute_hash(rendered_worker_js().as_bytes()))
+}
+
+fn rendered_index_html() -> &'static str {
+    static RENDERED: OnceLock<String> = OnceLock::new();
+    RENDERED.get_or_init(|| {
+        INDEX_HTML
+            .replace("__FAVICON_HASH__", favicon_hash())
+            .replace("__WORKER_HASH__", worker_hash())
+    })
 }
 
 fn index_etag() -> &'static str {
     static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| compute_etag(INDEX_HTML.as_bytes()))
+    ETAG.get_or_init(|| format_etag(&compute_hash(rendered_index_html().as_bytes())))
 }
 
 fn favicon_etag() -> &'static str {
     static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| compute_etag(FAVICON_SVG.as_bytes()))
+    ETAG.get_or_init(|| format_etag(favicon_hash()))
 }
 
 fn worker_etag() -> &'static str {
     static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| compute_etag(WORKER_JS.as_bytes()))
+    ETAG.get_or_init(|| format_etag(worker_hash()))
 }
 
 #[cfg(has_wasm_bundle)]
 fn wasm_js_etag() -> &'static str {
     static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| compute_etag(WASM_JS.as_bytes()))
+    ETAG.get_or_init(|| format_etag(wasm_js_hash()))
 }
 
 #[cfg(has_wasm_bundle)]
 fn wasm_bg_etag() -> &'static str {
     static ETAG: OnceLock<String> = OnceLock::new();
-    ETAG.get_or_init(|| compute_etag(WASM_BG))
+    ETAG.get_or_init(|| format_etag(wasm_bg_hash()))
 }
 
 fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
@@ -112,7 +162,7 @@ pub fn read_max_upload_bytes() -> usize {
 pub struct AppState {
     pub settings: ServerSettings,
     pub index: Arc<ArcSwap<Option<Arc<TemplateIndex>>>>,
-    pub templates_etag: Arc<ArcSwap<Option<String>>>,
+    pub templates_hash: Arc<ArcSwap<Option<String>>>,
     pub asset_lock: Arc<Mutex<()>>,
 }
 
@@ -124,6 +174,8 @@ struct HealthResponse {
 #[derive(Serialize)]
 struct ReadyResponse {
     ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates_version: Option<String>,
     #[serde(flatten)]
     info: AssetInfo,
 }
@@ -132,6 +184,16 @@ struct ReadyResponse {
 struct RefreshResponse {
     ok: bool,
     cards: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates_version: Option<String>,
+    #[serde(flatten)]
+    info: AssetInfo,
+}
+
+#[derive(Serialize)]
+struct AssetsInfoResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates_version: Option<String>,
     #[serde(flatten)]
     info: AssetInfo,
 }
@@ -179,15 +241,21 @@ pub fn create_app_for_server(settings: ServerSettings) -> Router {
 }
 
 fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
-    let initial_index = {
+    let (initial_index, initial_hash) = {
         let store = settings.store();
-        store.load_cached_template_index_sync().ok().map(Arc::new)
+        match store.load_cached_template_index_sync() {
+            Ok(idx) => {
+                let hash = compute_templates_hash_sync(&store.templates_path, &idx);
+                (Some(Arc::new(idx)), hash)
+            }
+            Err(_) => (None, None),
+        }
     };
 
     let state = AppState {
         settings: settings.clone(),
         index: Arc::new(ArcSwap::from_pointee(initial_index)),
-        templates_etag: Arc::new(ArcSwap::from_pointee(None)),
+        templates_hash: Arc::new(ArcSwap::from_pointee(initial_hash)),
         asset_lock: Arc::new(Mutex::new(())),
     };
 
@@ -198,14 +266,19 @@ fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
     Router::new()
         .route("/", get(index_page))
         .route("/worker.js", get(worker_js))
+        .route("/assets/{hash}/worker.js", get(worker_js_versioned))
         .route("/pkg/piovision_wasm.js", get(wasm_js))
+        .route("/assets/{hash}/piovision_wasm.js", get(wasm_js_versioned))
         .route("/pkg/piovision_wasm_bg.wasm", get(wasm_bg))
+        .route("/assets/{hash}/piovision_wasm_bg.wasm", get(wasm_bg_versioned))
         .route("/favicon.svg", get(favicon_svg))
+        .route("/assets/{hash}/favicon.svg", get(favicon_svg_versioned))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/assets", get(assets_info))
         .route("/v1/assets/refresh", post(assets_refresh))
         .route("/v1/templates.bin", get(templates_bin))
+        .route("/v1/templates/{hash}/templates.bin", get(templates_bin_versioned))
         .route(
             "/v1/recognize",
             post(recognize_handler)
@@ -222,6 +295,23 @@ fn spawn_background_warmup(state: AppState) {
     });
 }
 
+fn not_modified_response(etag: &str, cache_control: &'static str) -> Response {
+    let etag_val = HeaderValue::from_str(etag).expect("valid etag header");
+    let cc_val = HeaderValue::from_static(cache_control);
+    let vary_val = HeaderValue::from_static("Accept-Encoding");
+    let nosniff_val = HeaderValue::from_static("nosniff");
+    (
+        StatusCode::NOT_MODIFIED,
+        [
+            (header::ETAG, etag_val),
+            (header::CACHE_CONTROL, cc_val),
+            (header::VARY, vary_val),
+            (header::X_CONTENT_TYPE_OPTIONS, nosniff_val),
+        ],
+    )
+        .into_response()
+}
+
 fn serve_cached_asset(
     req_headers: &HeaderMap,
     content_type: &'static str,
@@ -229,21 +319,14 @@ fn serve_cached_asset(
     etag: &str,
     body: impl Into<axum::body::Body>,
 ) -> Response {
+    if if_none_match_hits(req_headers, etag) {
+        return not_modified_response(etag, cache_control);
+    }
+
     let etag_val = HeaderValue::from_str(etag).expect("valid etag header");
     let cc_val = HeaderValue::from_static(cache_control);
     let vary_val = HeaderValue::from_static("Accept-Encoding");
-
-    if if_none_match_hits(req_headers, etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag_val),
-                (header::CACHE_CONTROL, cc_val),
-                (header::VARY, vary_val),
-            ],
-        )
-            .into_response();
-    }
+    let nosniff_val = HeaderValue::from_static("nosniff");
 
     (
         StatusCode::OK,
@@ -252,8 +335,27 @@ fn serve_cached_asset(
             (header::CACHE_CONTROL, cc_val),
             (header::ETAG, etag_val),
             (header::VARY, vary_val),
+            (header::X_CONTENT_TYPE_OPTIONS, nosniff_val),
         ],
         body.into(),
+    )
+        .into_response()
+}
+
+fn not_found_no_store(msg: &'static str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        msg,
     )
         .into_response()
 }
@@ -262,9 +364,9 @@ async fn index_page(headers: HeaderMap) -> Response {
     serve_cached_asset(
         &headers,
         "text/html; charset=utf-8",
-        HTML_CACHE_CONTROL,
+        REVALIDATE_CACHE_CONTROL,
         index_etag(),
-        INDEX_HTML,
+        rendered_index_html(),
     )
 }
 
@@ -272,9 +374,22 @@ async fn worker_js(headers: HeaderMap) -> Response {
     serve_cached_asset(
         &headers,
         "application/javascript; charset=utf-8",
-        WORKER_CACHE_CONTROL,
+        REVALIDATE_CACHE_CONTROL,
         worker_etag(),
-        WORKER_JS,
+        rendered_worker_js(),
+    )
+}
+
+async fn worker_js_versioned(Path(hash): Path<String>, headers: HeaderMap) -> Response {
+    if hash != worker_hash() {
+        return not_found_no_store("Worker asset version not found");
+    }
+    serve_cached_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        IMMUTABLE_CACHE_CONTROL,
+        worker_etag(),
+        rendered_worker_js(),
     )
 }
 
@@ -284,7 +399,7 @@ async fn wasm_js(headers: HeaderMap) -> Response {
         serve_cached_asset(
             &headers,
             "application/javascript; charset=utf-8",
-            WASM_CACHE_CONTROL,
+            REVALIDATE_CACHE_CONTROL,
             wasm_js_etag(),
             WASM_JS,
         )
@@ -292,7 +407,28 @@ async fn wasm_js(headers: HeaderMap) -> Response {
     #[cfg(not(has_wasm_bundle))]
     {
         let _ = headers;
-        (StatusCode::NOT_FOUND, "WASM bundle not built").into_response()
+        not_found_no_store("WASM bundle not built")
+    }
+}
+
+async fn wasm_js_versioned(Path(hash): Path<String>, headers: HeaderMap) -> Response {
+    #[cfg(has_wasm_bundle)]
+    {
+        if hash != wasm_js_hash() {
+            return not_found_no_store("WASM JS asset version not found");
+        }
+        serve_cached_asset(
+            &headers,
+            "application/javascript; charset=utf-8",
+            IMMUTABLE_CACHE_CONTROL,
+            wasm_js_etag(),
+            WASM_JS,
+        )
+    }
+    #[cfg(not(has_wasm_bundle))]
+    {
+        let _ = (hash, headers);
+        not_found_no_store("WASM bundle not built")
     }
 }
 
@@ -302,7 +438,7 @@ async fn wasm_bg(headers: HeaderMap) -> Response {
         serve_cached_asset(
             &headers,
             "application/wasm",
-            WASM_CACHE_CONTROL,
+            REVALIDATE_CACHE_CONTROL,
             wasm_bg_etag(),
             WASM_BG,
         )
@@ -310,7 +446,28 @@ async fn wasm_bg(headers: HeaderMap) -> Response {
     #[cfg(not(has_wasm_bundle))]
     {
         let _ = headers;
-        (StatusCode::NOT_FOUND, "WASM bundle not built").into_response()
+        not_found_no_store("WASM bundle not built")
+    }
+}
+
+async fn wasm_bg_versioned(Path(hash): Path<String>, headers: HeaderMap) -> Response {
+    #[cfg(has_wasm_bundle)]
+    {
+        if hash != wasm_bg_hash() {
+            return not_found_no_store("WASM binary asset version not found");
+        }
+        serve_cached_asset(
+            &headers,
+            "application/wasm",
+            IMMUTABLE_CACHE_CONTROL,
+            wasm_bg_etag(),
+            WASM_BG,
+        )
+    }
+    #[cfg(not(has_wasm_bundle))]
+    {
+        let _ = (hash, headers);
+        not_found_no_store("WASM bundle not built")
     }
 }
 
@@ -318,40 +475,56 @@ async fn favicon_svg(headers: HeaderMap) -> Response {
     serve_cached_asset(
         &headers,
         "image/svg+xml",
-        FAVICON_CACHE_CONTROL,
+        REVALIDATE_CACHE_CONTROL,
         favicon_etag(),
         FAVICON_SVG,
     )
 }
 
-async fn templates_bin(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let index = match ensure_index_loaded(&state).await {
-        Ok(idx) => idx,
-        Err(err) => return error_response(err),
+async fn favicon_svg_versioned(Path(hash): Path<String>, headers: HeaderMap) -> Response {
+    let cache_control = if hash == favicon_hash() {
+        IMMUTABLE_CACHE_CONTROL
+    } else {
+        REVALIDATE_CACHE_CONTROL
     };
+    serve_cached_asset(
+        &headers,
+        "image/svg+xml",
+        cache_control,
+        favicon_etag(),
+        FAVICON_SVG,
+    )
+}
 
-    if let Some(etag) = state.templates_etag.load().as_ref()
-        && if_none_match_hits(&headers, etag)
+fn compute_templates_hash_sync(templates_path: &std::path::Path, index: &TemplateIndex) -> Option<String> {
+    if templates_path.exists()
+        && let Ok(disk) = std::fs::read(templates_path)
     {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (
-                    header::ETAG,
-                    HeaderValue::from_str(etag).expect("valid etag header"),
-                ),
-                (
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static(TEMPLATES_CACHE_CONTROL),
-                ),
-                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-            ],
-        )
-            .into_response();
+        return Some(compute_hash(&disk));
     }
+    index.to_bytes().ok().map(|b| compute_hash(&b))
+}
 
+async fn resolve_templates_hash(state: &AppState) -> Option<String> {
+    if let Some(hash) = state.templates_hash.load().as_ref() {
+        return Some(hash.clone());
+    }
+    let idx = state.index.load().as_ref().as_ref().map(Arc::clone)?;
     let templates_path = state.settings.store().templates_path;
-    let bytes = match tokio::task::spawn_blocking(move || {
+    let hash = tokio::task::spawn_blocking(move || compute_templates_hash_sync(&templates_path, &idx))
+        .await
+        .ok()
+        .flatten()?;
+    state.templates_hash.store(Arc::new(Some(hash.clone())));
+    Some(hash)
+}
+
+async fn load_templates_bytes(
+    state: &AppState,
+    index: Arc<TemplateIndex>,
+) -> Result<Vec<u8>, DeckVisionError> {
+    let templates_path = state.settings.store().templates_path;
+    match tokio::task::spawn_blocking(move || {
         if templates_path.exists()
             && let Ok(disk) = std::fs::read(&templates_path)
         {
@@ -361,24 +534,105 @@ async fn templates_bin(State(state): State<AppState>, headers: HeaderMap) -> Res
     })
     .await
     {
-        Ok(Ok(b)) => b,
-        Ok(Err(err)) => return error_response(err),
-        Err(e) => {
-            return error_response(DeckVisionError::with_details(
-                "internal_server_error",
-                "Failed to load template binary.",
-                json!({ "cause": e.to_string() }),
-            ));
-        }
+        Ok(res) => res,
+        Err(e) => Err(DeckVisionError::with_details(
+            "internal_server_error",
+            "Failed to load template binary.",
+            json!({ "cause": e.to_string() }),
+        )),
+    }
+}
+
+async fn templates_bin(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let index = match ensure_index_loaded(&state).await {
+        Ok(idx) => idx,
+        Err(err) => return error_response(err),
     };
 
-    let etag = compute_etag(&bytes);
-    state.templates_etag.store(Arc::new(Some(etag.clone())));
+    if let Some(cur) = resolve_templates_hash(&state).await {
+        let etag = format_etag(&cur);
+        if if_none_match_hits(&headers, &etag) {
+            return not_modified_response(&etag, REVALIDATE_CACHE_CONTROL);
+        }
+    }
+
+    let bytes = match load_templates_bytes(&state, index).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
+    };
+
+    let hash = compute_hash(&bytes);
+    let etag = format_etag(&hash);
+    state.templates_hash.store(Arc::new(Some(hash)));
 
     serve_cached_asset(
         &headers,
         "application/octet-stream",
-        TEMPLATES_CACHE_CONTROL,
+        REVALIDATE_CACHE_CONTROL,
+        &etag,
+        bytes,
+    )
+}
+
+fn templates_redirect_response(hash: &str) -> Response {
+    let location = HeaderValue::from_str(&format!("/v1/templates/{hash}/templates.bin"))
+        .expect("valid redirect location header");
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [
+            (header::LOCATION, location),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+    )
+        .into_response()
+}
+
+async fn templates_bin_versioned(
+    Path(hash): Path<String>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let index = match ensure_index_loaded(&state).await {
+        Ok(idx) => idx,
+        Err(err) => return error_response(err),
+    };
+
+    if let Some(cur) = resolve_templates_hash(&state).await {
+        if hash != cur {
+            return templates_redirect_response(&cur);
+        }
+        let etag = format_etag(&cur);
+        if if_none_match_hits(&headers, &etag) {
+            return not_modified_response(&etag, IMMUTABLE_CACHE_CONTROL);
+        }
+    }
+
+    let bytes = match load_templates_bytes(&state, index).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
+    };
+
+    let actual_hash = compute_hash(&bytes);
+    state
+        .templates_hash
+        .store(Arc::new(Some(actual_hash.clone())));
+
+    if hash != actual_hash {
+        return templates_redirect_response(&actual_hash);
+    }
+
+    let etag = format_etag(&actual_hash);
+    serve_cached_asset(
+        &headers,
+        "application/octet-stream",
+        IMMUTABLE_CACHE_CONTROL,
         &etag,
         bytes,
     )
@@ -387,10 +641,16 @@ async fn templates_bin(State(state): State<AppState>, headers: HeaderMap) -> Res
 fn no_store_json<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     (
         status,
-        [(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
-        )],
+        [
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(NO_STORE_CACHE_CONTROL),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
         Json(payload),
     )
         .into_response()
@@ -409,7 +669,15 @@ async fn readyz(State(state): State<AppState>) -> Response {
     let store = state.settings.store();
     let info = store.info();
     if store.is_ready() {
-        no_store_json(StatusCode::OK, &ReadyResponse { ok: true, info })
+        let templates_version = resolve_templates_hash(&state).await;
+        no_store_json(
+            StatusCode::OK,
+            &ReadyResponse {
+                ok: true,
+                templates_version,
+                info,
+            },
+        )
     } else {
         error_response(DeckVisionError::with_details(
             "asset_cache_not_ready",
@@ -429,33 +697,42 @@ async fn readyz(State(state): State<AppState>) -> Response {
 }
 
 async fn assets_info(State(state): State<AppState>) -> Response {
-    (
+    let info = state.settings.store().info();
+    let templates_version = resolve_templates_hash(&state).await;
+    no_store_json(
         StatusCode::OK,
-        [
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static(ASSETS_INFO_CACHE_CONTROL),
-            ),
-            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-        ],
-        Json(state.settings.store().info()),
+        &AssetsInfoResponse {
+            templates_version,
+            info,
+        },
     )
-        .into_response()
 }
 
 async fn assets_refresh(State(state): State<AppState>) -> Response {
     let _guard = state.asset_lock.lock().await;
     let store = state.settings.store();
+    let templates_path = store.templates_path.clone();
     match store.refresh().await {
         Ok((cards, idx)) => {
-            state.index.store(Arc::new(Some(Arc::new(idx))));
-            state.templates_etag.store(Arc::new(None));
+            let idx = Arc::new(idx);
+            let idx_for_hash = Arc::clone(&idx);
+            let templates_version = tokio::task::spawn_blocking(move || {
+                compute_templates_hash_sync(&templates_path, &idx_for_hash)
+            })
+            .await
+            .ok()
+            .flatten();
+            state.index.store(Arc::new(Some(idx)));
+            state
+                .templates_hash
+                .store(Arc::new(templates_version.clone()));
             let info = store.info();
             no_store_json(
                 StatusCode::OK,
                 &RefreshResponse {
                     ok: true,
                     cards: cards.len(),
+                    templates_version,
                     info,
                 },
             )
@@ -473,8 +750,17 @@ async fn ensure_index_loaded(state: &AppState) -> Result<Arc<TemplateIndex>, Dec
         return Ok(Arc::clone(idx));
     }
     let store = state.settings.store();
+    let templates_path = store.templates_path.clone();
     let idx = Arc::new(store.load_or_refresh_template_index().await?);
+    let idx_for_hash = Arc::clone(&idx);
+    let hash = tokio::task::spawn_blocking(move || {
+        compute_templates_hash_sync(&templates_path, &idx_for_hash)
+    })
+    .await
+    .ok()
+    .flatten();
     state.index.store(Arc::new(Some(Arc::clone(&idx))));
+    state.templates_hash.store(Arc::new(hash));
     Ok(idx)
 }
 
@@ -646,13 +932,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let cc = res.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap().to_owned();
-        assert!(cc.contains("s-maxage=3600"));
-        assert!(cc.contains("stale-while-revalidate=86400"));
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
         assert_eq!(res.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+        assert_eq!(res.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
         let etag = res.headers().get(header::ETAG).unwrap().to_str().unwrap().to_owned();
         let html = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(html.contains("Piovision"));
+        let w_hash = worker_hash();
+        let f_hash = favicon_hash();
+        assert!(html.contains(&format!("/assets/{w_hash}/worker.js")));
+        assert!(html.contains(&format!("/assets/{f_hash}/favicon.svg")));
+        assert!(!html.contains("__WORKER_HASH__"));
+        assert!(!html.contains("__FAVICON_HASH__"));
 
         let res_304 = app
             .clone()
@@ -665,6 +956,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(res_304.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
 
         let res_fav = app
             .clone()
@@ -672,14 +964,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_fav.status(), StatusCode::OK);
-        assert!(
-            res_fav
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("immutable")
+        assert_eq!(res_fav.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+
+        let res_fav_v = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/assets/{f_hash}/favicon.svg"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_fav_v.status(), StatusCode::OK);
+        assert_eq!(
+            res_fav_v.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let res_fav_stale = app
+            .clone()
+            .oneshot(
+                Request::get("/assets/stale000/favicon.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_fav_stale.status(), StatusCode::OK);
+        assert_eq!(
+            res_fav_stale.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
         );
 
         let res_worker = app
@@ -688,6 +1002,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_worker.status(), StatusCode::OK);
+        assert_eq!(res_worker.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
         assert!(
             res_worker
                 .headers()
@@ -696,6 +1011,60 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .contains("javascript")
+        );
+
+        let res_worker_v = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/assets/{w_hash}/worker.js"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_worker_v.status(), StatusCode::OK);
+        assert_eq!(
+            res_worker_v.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        let w_etag = res_worker_v
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let worker_body =
+            String::from_utf8(res_worker_v.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(!worker_body.contains("__WASM_JS_HASH__"));
+        assert!(!worker_body.contains("__WASM_BG_HASH__"));
+
+        let res_worker_v_304 = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/assets/{w_hash}/worker.js"))
+                    .header(header::IF_NONE_MATCH, &w_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_worker_v_304.status(), StatusCode::NOT_MODIFIED);
+
+        let res_worker_stale = app
+            .clone()
+            .oneshot(
+                Request::get("/assets/stale000/worker.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_worker_stale.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            res_worker_stale.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
         );
 
         let res = app
@@ -723,6 +1092,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
         let body: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["endpoint"], "https://example.test/api");
     }
@@ -778,7 +1148,7 @@ mod tests {
                 max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             },
             index: Arc::new(ArcSwap::from_pointee(Some(index))),
-            templates_etag: Arc::new(ArcSwap::from_pointee(None)),
+            templates_hash: Arc::new(ArcSwap::from_pointee(None)),
             asset_lock: Arc::new(Mutex::new(())),
         };
         let app_with_idx = Router::new()
@@ -878,12 +1248,16 @@ mod tests {
                 max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             },
             index: Arc::new(ArcSwap::from_pointee(Some(index))),
-            templates_etag: Arc::new(ArcSwap::from_pointee(None)),
+            templates_hash: Arc::new(ArcSwap::from_pointee(None)),
             asset_lock: Arc::new(Mutex::new(())),
         };
         let app = Router::new()
             .route("/v1/recognize", post(recognize_handler))
             .route("/v1/templates.bin", get(templates_bin))
+            .route(
+                "/v1/templates/{hash}/templates.bin",
+                get(templates_bin_versioned),
+            )
             .with_state(state);
 
         let t_res = app
@@ -892,14 +1266,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(t_res.status(), StatusCode::OK);
-        assert!(
-            t_res
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("s-maxage=86400")
+        assert_eq!(
+            t_res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        assert_eq!(
+            t_res.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
         );
         let t_etag = t_res
             .headers()
@@ -908,6 +1281,7 @@ mod tests {
             .to_str()
             .unwrap()
             .to_owned();
+        let t_hash = t_etag.trim_matches('"').to_owned();
         let t_bytes = t_res.into_body().collect().await.unwrap().to_bytes();
         assert!(t_bytes.starts_with(b"PIOV"));
 
@@ -922,6 +1296,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(t_304.status(), StatusCode::NOT_MODIFIED);
+
+        let t_ver_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/templates/{t_hash}/templates.bin"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t_ver_res.status(), StatusCode::OK);
+        assert_eq!(
+            t_ver_res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let t_ver_304 = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/templates/{t_hash}/templates.bin"))
+                    .header(header::IF_NONE_MATCH, &t_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t_ver_304.status(), StatusCode::NOT_MODIFIED);
+
+        let t_stale = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/templates/stalehash/templates.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t_stale.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            t_stale.headers().get(header::LOCATION).unwrap(),
+            &format!("/v1/templates/{t_hash}/templates.bin")
+        );
+        assert_eq!(
+            t_stale.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
 
         let boundary = "BOUNDARY_DETAILS";
         let png = piovision_core::image_io::encode_png_bytes(&canvas);

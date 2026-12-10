@@ -65,14 +65,14 @@ mise run serve
 
 ## HTTP API & Apple HIG WASM Web UI
 
-- `GET /` — built-in single-file Apple HIG web interface (drag-and-drop, `⌘V`/`Ctrl+V` paste, Light/Dark mode, bilingual 中文/EN with official card names, grouped/all-30 card views, and per-stage latency bars), served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, and `Cache-Control: public, max-age=300, s-maxage=3600, stale-while-revalidate=86400`.
-- `GET /worker.js`, `GET /pkg/piovision_wasm.js`, `GET /pkg/piovision_wasm_bg.wasm` — browser Web Worker and SIMD128 WASM module running recognition locally in the client (`ETag` + long-lived CDN `Cache-Control`). Falls back transparently to `POST /v1/recognize?details=1` if WASM is unavailable.
-- `GET /v1/templates.bin` — compact v3 template index (~4.8 MB raw) served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, and `Cache-Control: public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800`.
-- `GET /favicon.svg` — immutable SVG app icon (`Cache-Control: public, max-age=604800, s-maxage=2592000, immutable` + `ETag`).
+- `GET /` — built-in single-file Apple HIG web interface (drag-and-drop, `⌘V`/`Ctrl+V` paste, Light/Dark mode, bilingual 中文/EN with official card names, grouped/all-30 card views, and per-stage latency bars), served with strong `ETag` (`304 Not Modified`), `Vary: Accept-Encoding`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache`.
+- `GET /assets/{hash}/worker.js`, `GET /assets/{hash}/piovision_wasm.js`, `GET /assets/{hash}/piovision_wasm_bg.wasm` — content-hashed browser Web Worker and SIMD128 WASM module running recognition locally in the client (`Cache-Control: public, max-age=31536000, immutable`). Unversioned paths (`/worker.js`, `/pkg/piovision_wasm.js`, `/pkg/piovision_wasm_bg.wasm`) remain available with `Cache-Control: no-cache` + `ETag`. Falls back transparently to `POST /v1/recognize?details=1` if WASM is unavailable.
+- `GET /v1/templates/{hash}/templates.bin` & `GET /v1/templates.bin` — compact v3 template index (~4.8 MB raw). Versioned requests matching the active index hash are served with `Cache-Control: public, max-age=31536000, immutable` (stale hashes receive a `307 Temporary Redirect` with `Cache-Control: no-store`); unversioned requests use `Cache-Control: no-cache` + strong `ETag`.
+- `GET /assets/{hash}/favicon.svg` & `GET /favicon.svg` — SVG app icon (`public, max-age=31536000, immutable` when matching the current hash; `no-cache` + `ETag` otherwise).
 - `GET /healthz` — process health check (`{"ok": true}`, `Cache-Control: no-store`).
-- `GET /readyz` — `200` when metadata and `templates.bin` are cached, `503` (`asset_cache_not_ready`) otherwise (`Cache-Control: no-store`).
-- `GET /v1/assets` — asset cache status (`Cache-Control: public, max-age=10, s-maxage=30, stale-while-revalidate=60`).
-- `POST /v1/assets/refresh` — concurrently refreshes metadata/images, rebuilds `templates.bin`, and atomically swaps the in-memory index (`no-store`).
+- `GET /readyz` — `200` with `templates_version` when metadata and `templates.bin` are cached, `503` (`asset_cache_not_ready`) otherwise (`Cache-Control: no-store`).
+- `GET /v1/assets` — asset cache status and active `templates_version` (`Cache-Control: no-store`).
+- `POST /v1/assets/refresh` — concurrently refreshes metadata/images, rebuilds `templates.bin`, atomically swaps the in-memory index, and updates `templates_version` (`no-store`).
 - `POST /v1/recognize` — accepts `multipart/form-data` field `image` in memory (no temp files) and runs recognition on `tokio::task::spawn_blocking` (`no-store`). Pass `?details=1` to include `character_details`, `card_details`, and `timing`.
 
 Environment variables:
@@ -84,8 +84,9 @@ Environment variables:
 
 ## CDN & Caching Behavior
 
-- `GET /` and `GET /favicon.svg` emit strong `ETag` (`304 Not Modified` on `If-None-Match`), `Vary: Accept-Encoding`, and `s-maxage` / `stale-while-revalidate` / `immutable` directives for edge CDN caching.
-- `/healthz`, `/readyz`, `/v1/recognize`, and `/v1/assets/refresh` send `Cache-Control: no-store`.
+- `GET /` and unversioned asset paths (`/worker.js`, `/pkg/piovision_wasm.js`, `/pkg/piovision_wasm_bg.wasm`, `/favicon.svg`, `/v1/templates.bin`) emit `Cache-Control: no-cache`, strong `ETag` (`304 Not Modified` on `If-None-Match`), `Vary: Accept-Encoding`, and `X-Content-Type-Options: nosniff` so deployments and index updates take effect immediately.
+- Content-hashed asset paths (`/assets/{hash}/worker.js`, `/assets/{hash}/piovision_wasm.js`, `/assets/{hash}/piovision_wasm_bg.wasm`, `/assets/{hash}/favicon.svg`, `/v1/templates/{hash}/templates.bin`) emit `Cache-Control: public, max-age=31536000, immutable` for zero-origin-hit CDN caching and instant invalidation on deploy or asset refresh.
+- `/healthz`, `/readyz`, `/v1/assets`, `/v1/assets/refresh`, `/v1/recognize`, stale `404` / `307` responses, and error responses send `Cache-Control: no-store`.
 - On cold startup with an empty cache, `serve` warms the card index asynchronously in the background while `/healthz` returns `200` immediately.
 
 ## Docker
