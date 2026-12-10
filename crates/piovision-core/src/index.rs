@@ -115,16 +115,7 @@ pub fn extract_coarse_from_fine_full(
 pub fn extract_card_feature(resizer: &mut Resizer, img: &RgbImage) -> ([f32; COARSE_LEN], Vec<u8>) {
     let alg = ResizeAlg::Convolution(FilterType::Bilinear);
     let mut fine_full = vec![0u8; FINE_RGB_LEN];
-    resize_rgb_into(
-        resizer,
-        &img.data,
-        img.width,
-        img.height,
-        FINE_W,
-        FINE_H,
-        &mut fine_full,
-        alg,
-    );
+    resize_rgb_into(resizer, img, (FINE_W, FINE_H), &mut fine_full, alg);
 
     let mut coarse_rgb = [0u8; COARSE_LEN];
     let mut coarse = [0.0f32; COARSE_LEN];
@@ -214,12 +205,13 @@ impl TemplateIndex {
         if bytes.len() < 16 || &bytes[0..4] != INDEX_MAGIC {
             return Err(err("Template index magic mismatch."));
         }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let version = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| err("Corrupt header."))?);
         if version != INDEX_VERSION {
             return Err(err("Template index version mismatch."));
         }
-        let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let meta_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| err("Corrupt header."))?) as usize;
+        let meta_len =
+            u32::from_le_bytes(bytes[12..16].try_into().map_err(|_| err("Corrupt header."))?) as usize;
         let pad = (4 - (meta_len % 4)) % 4;
         let meta_end = 16usize.checked_add(meta_len).ok_or_else(|| err("Corrupt header."))?;
         let data_start = meta_end.checked_add(pad).ok_or_else(|| err("Corrupt header."))?;
@@ -242,8 +234,8 @@ impl TemplateIndex {
 
         let mut offset = data_start;
         let mut coarse_inner = Vec::with_capacity(n * COARSE_LEN);
-        for chunk in bytes[offset..offset + coarse_bytes].chunks_exact(4) {
-            coarse_inner.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in bytes[offset..offset + coarse_bytes].as_chunks::<4>().0 {
+            coarse_inner.push(f32::from_le_bytes(chunk));
         }
         offset += coarse_bytes;
 

@@ -79,7 +79,7 @@ pub fn recognize_rgb_image(
     match fast_result {
         Ok(output) => {
             timing.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-            return Ok((output, timing));
+            Ok((output, timing))
         }
         Err(_) => {
             // Pass 2: Fallback Path (adds multi-threshold Sobel + closed blobs + second scale).

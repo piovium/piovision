@@ -133,21 +133,20 @@ pub fn encode_png_bytes(img: &RgbImage) -> Vec<u8> {
 
 pub fn resize_rgb_into(
     resizer: &mut Resizer,
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
+    src: &RgbImage,
+    dst_size: (u32, u32),
     dst: &mut [u8],
     alg: ResizeAlg,
 ) {
-    debug_assert_eq!(src.len(), (src_w as usize) * (src_h as usize) * 3);
+    let (dst_w, dst_h) = dst_size;
+    debug_assert_eq!(src.data.len(), (src.width as usize) * (src.height as usize) * 3);
     debug_assert_eq!(dst.len(), (dst_w as usize) * (dst_h as usize) * 3);
-    if src_w == dst_w && src_h == dst_h {
-        dst.copy_from_slice(src);
+    if src.width == dst_w && src.height == dst_h {
+        dst.copy_from_slice(&src.data);
         return;
     }
-    let src_img = ImageRef::new(src_w, src_h, src, PixelType::U8x3).expect("valid src image");
+    let src_img =
+        ImageRef::new(src.width, src.height, &src.data, PixelType::U8x3).expect("valid src image");
     let mut dst_img =
         Image::from_slice_u8(dst_w, dst_h, dst, PixelType::U8x3).expect("valid dst image");
     let options = ResizeOptions::new().resize_alg(alg);
@@ -159,15 +158,13 @@ pub fn resize_rgb_into(
 pub fn resize_rgb_cropped_into(
     resizer: &mut Resizer,
     src: &RgbImage,
-    crop_x: u32,
-    crop_y: u32,
-    crop_w: u32,
-    crop_h: u32,
-    dst_w: u32,
-    dst_h: u32,
+    crop: (u32, u32, u32, u32),
+    dst_size: (u32, u32),
     dst: &mut [u8],
     alg: ResizeAlg,
 ) {
+    let (crop_x, crop_y, crop_w, crop_h) = crop;
+    let (dst_w, dst_h) = dst_size;
     debug_assert_eq!(dst.len(), (dst_w as usize) * (dst_h as usize) * 3);
     let src_img =
         ImageRef::new(src.width, src.height, &src.data, PixelType::U8x3).expect("valid src image");
@@ -184,23 +181,14 @@ pub fn resize_rgb_cropped_into(
 pub fn resize_rgb(src: &RgbImage, dst_w: u32, dst_h: u32, alg: ResizeAlg) -> RgbImage {
     let mut resizer = Resizer::new();
     let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
-    resize_rgb_into(
-        &mut resizer,
-        &src.data,
-        src.width,
-        src.height,
-        dst_w,
-        dst_h,
-        &mut out,
-        alg,
-    );
+    resize_rgb_into(&mut resizer, src, (dst_w, dst_h), &mut out, alg);
     RgbImage::new(dst_w, dst_h, out)
 }
 
 #[inline]
 pub fn rgb_to_gray_bt601(rgb: &[u8], out: &mut [u8]) {
     debug_assert_eq!(rgb.len(), out.len() * 3);
-    for (px, dst) in rgb.chunks_exact(3).zip(out.iter_mut()) {
+    for (px, dst) in rgb.as_chunks::<3>().0.iter().zip(out.iter_mut()) {
         // Integer approximation matching OpenCV BT.601 RGB->Gray:
         // (77*R + 150*G + 29*B + 128) >> 8
         let r = px[0] as u32;

@@ -129,14 +129,17 @@ async fn async_main() -> ExitCode {
                                 "characters": info.characters,
                                 "actions": info.actions,
                             }))
-                            .unwrap()
+                            .expect("json serialization succeeds")
                         );
                         ExitCode::SUCCESS
                     }
                     Err(err) => print_error_and_exit(&err),
                 },
                 AssetsAction::Info => {
-                    println!("{}", serde_json::to_string(&store.info()).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string(&store.info()).expect("json serialization succeeds")
+                    );
                     ExitCode::SUCCESS
                 }
             }
@@ -185,7 +188,10 @@ async fn async_main() -> ExitCode {
                         );
                     }
                     if as_json {
-                        println!("{}", serde_json::to_string(&output).unwrap());
+                        println!(
+                            "{}",
+                            serde_json::to_string(&output).expect("json serialization succeeds")
+                        );
                     } else {
                         println!("{}", output.code);
                     }

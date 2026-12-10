@@ -82,7 +82,7 @@ fn candidate_priority(c: CardCandidate) -> (i32, i64, i64) {
 
 pub fn non_max_suppression(candidates: &[CardCandidate], iou_threshold: f64) -> Vec<CardCandidate> {
     let mut ordered = candidates.to_vec();
-    ordered.sort_by(|a, b| candidate_priority(*b).cmp(&candidate_priority(*a)));
+    ordered.sort_by_key(|a| std::cmp::Reverse(candidate_priority(*a)));
 
     let mut kept: Vec<CardCandidate> = Vec::with_capacity(ordered.len().min(128));
     for cand in ordered {
@@ -106,28 +106,36 @@ fn is_card_shape(w: i32, h: i32, min_h: i32, max_h: i32) -> bool {
     (0.42..=0.78).contains(&aspect)
 }
 
-#[inline]
-fn make_scaled_candidate(
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+type RectBox = (i32, i32, i32, i32);
+type MaskBoxes = (CandidateSource, Vec<RectBox>);
+
+#[derive(Clone, Copy)]
+struct BoxFilterCtx {
     scale_back: f64,
-    source: CandidateSource,
     orig_w: i32,
     orig_h: i32,
+    min_h: i32,
+    max_h: i32,
+}
+
+#[inline]
+fn make_scaled_candidate(
+    rect: RectBox,
+    source: CandidateSource,
+    ctx: BoxFilterCtx,
 ) -> Option<CardCandidate> {
-    let sx = ((x as f64) * scale_back).round() as i32;
-    let sy = ((y as f64) * scale_back).round() as i32;
-    let sw = ((w as f64) * scale_back).round() as i32;
-    let sh = ((h as f64) * scale_back).round() as i32;
+    let (x, y, w, h) = rect;
+    let sx = ((x as f64) * ctx.scale_back).round() as i32;
+    let sy = ((y as f64) * ctx.scale_back).round() as i32;
+    let sw = ((w as f64) * ctx.scale_back).round() as i32;
+    let sh = ((h as f64) * ctx.scale_back).round() as i32;
     if sw <= 0 || sh <= 0 {
         return None;
     }
-    let sx = sx.clamp(0, orig_w.saturating_sub(1));
-    let sy = sy.clamp(0, orig_h.saturating_sub(1));
-    let sw = sw.min(orig_w - sx);
-    let sh = sh.min(orig_h - sy);
+    let sx = sx.clamp(0, ctx.orig_w.saturating_sub(1));
+    let sy = sy.clamp(0, ctx.orig_h.saturating_sub(1));
+    let sw = sw.min(ctx.orig_w - sx);
+    let sh = sh.min(ctx.orig_h - sy);
     if sw <= 0 || sh <= 0 {
         return None;
     }
@@ -344,7 +352,7 @@ fn estimate_dominant_canvas_rgb(rgb: &[u8]) -> [u8; 3] {
     let mut all_hist = [0u32; 4096];
     let mut neutral_total = 0u32;
 
-    for px in rgb.chunks_exact(6) {
+    for px in rgb.as_chunks::<6>().0 {
         let r = px[0];
         let g = px[1];
         let b = px[2];
@@ -410,18 +418,14 @@ fn build_sobel_mask(gray: &[u8], w: usize, h: usize, grad_thresh: i32) -> Vec<u8
 }
 
 fn collect_filtered_boxes(
-    rects: Vec<(i32, i32, i32, i32)>,
-    scale_back: f64,
+    rects: Vec<RectBox>,
     source: CandidateSource,
-    orig_w: i32,
-    orig_h: i32,
-    min_h: i32,
-    max_h: i32,
+    ctx: BoxFilterCtx,
     out: &mut Vec<CardCandidate>,
 ) {
-    for (x, y, w, h) in rects {
-        if let Some(cand) = make_scaled_candidate(x, y, w, h, scale_back, source, orig_w, orig_h)
-            && is_card_shape(cand.w, cand.h, min_h, max_h)
+    for rect in rects {
+        if let Some(cand) = make_scaled_candidate(rect, source, ctx)
+            && is_card_shape(cand.w, cand.h, ctx.min_h, ctx.max_h)
         {
             out.push(cand);
         }
@@ -440,11 +444,8 @@ fn prepare_working_image(image: &RgbImage, target_pixels: f64) -> (RgbImage, f64
     let mut data = vec![0u8; (dw as usize) * (dh as usize) * 3];
     resize_rgb_into(
         &mut resizer,
-        &image.data,
-        image.width,
-        image.height,
-        dw,
-        dh,
+        image,
+        (dw, dh),
         &mut data,
         ResizeAlg::Convolution(FilterType::Box),
     );
@@ -459,6 +460,13 @@ pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
     let max_h = ((orig_h as f64) * 0.55) as i32;
 
     let (work, scale_back) = prepare_working_image(image, 520_000.0);
+    let ctx = BoxFilterCtx {
+        scale_back,
+        orig_w,
+        orig_h,
+        min_h,
+        max_h,
+    };
     let w = work.width as usize;
     let h = work.height as usize;
     let n_px = w * h;
@@ -470,7 +478,7 @@ pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
     let mut sat_mask = vec![0u8; n_px];
     let mut gray = vec![0u8; n_px];
 
-    for (i, px) in work.data.chunks_exact(3).enumerate() {
+    for (i, px) in work.data.as_chunks::<3>().0.iter().enumerate() {
         let r = px[0];
         let g = px[1];
         let b = px[2];
@@ -509,28 +517,19 @@ pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
     }
 
     #[cfg(feature = "parallel")]
-    let per_mask: Vec<(CandidateSource, Vec<(i32, i32, i32, i32)>)> = tasks
+    let per_mask: Vec<MaskBoxes> = tasks
         .into_par_iter()
         .map(|(mask, conn8, src)| (src, extract_cc_boxes(mask, w, h, conn8)))
         .collect();
     #[cfg(not(feature = "parallel"))]
-    let per_mask: Vec<(CandidateSource, Vec<(i32, i32, i32, i32)>)> = tasks
+    let per_mask: Vec<MaskBoxes> = tasks
         .into_iter()
         .map(|(mask, conn8, src)| (src, extract_cc_boxes(mask, w, h, conn8)))
         .collect();
 
     let mut candidates = Vec::with_capacity(256);
     for (src, rects) in per_mask {
-        collect_filtered_boxes(
-            rects,
-            scale_back,
-            src,
-            orig_w,
-            orig_h,
-            min_h,
-            max_h,
-            &mut candidates,
-        );
+        collect_filtered_boxes(rects, src, ctx, &mut candidates);
     }
 
     non_max_suppression(&candidates, 0.45)
@@ -544,13 +543,20 @@ pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
 
     let mut candidates = detect_card_candidates_fast(image);
     let (work, scale_back) = prepare_working_image(image, 650_000.0);
+    let ctx = BoxFilterCtx {
+        scale_back,
+        orig_w,
+        orig_h,
+        min_h,
+        max_h,
+    };
     let w = work.width as usize;
     let h = work.height as usize;
 
     let mut sat_mask = vec![0u8; w * h];
     let mut val_mask = vec![0u8; w * h];
     let mut gray = vec![0u8; w * h];
-    for (i, px) in work.data.chunks_exact(3).enumerate() {
+    for (i, px) in work.data.as_chunks::<3>().0.iter().enumerate() {
         let max_c = px[0].max(px[1]).max(px[2]);
         let min_c = px[0].min(px[1]).min(px[2]);
         if max_c > 0 && ((max_c - min_c) as u32 * 255 / (max_c as u32)) >= 35 {
@@ -568,12 +574,8 @@ pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
     for mask in [&sat_mask, &val_mask, &sat_closed, &val_closed] {
         collect_filtered_boxes(
             extract_cc_boxes(mask, w, h, false),
-            scale_back,
             CandidateSource::Blob,
-            orig_w,
-            orig_h,
-            min_h,
-            max_h,
+            ctx,
             &mut candidates,
         );
     }
@@ -584,18 +586,21 @@ pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
         for (m, conn) in [(&edges, true), (&dilated, true)] {
             collect_filtered_boxes(
                 extract_cc_boxes(m, w, h, conn),
-                scale_back,
                 CandidateSource::Contour,
-                orig_w,
-                orig_h,
-                min_h,
-                max_h,
+                ctx,
                 &mut candidates,
             );
         }
     }
 
     let (work_small, scale_back_small) = prepare_working_image(image, 320_000.0);
+    let small_ctx = BoxFilterCtx {
+        scale_back: scale_back_small,
+        orig_w,
+        orig_h,
+        min_h,
+        max_h,
+    };
     let sw = work_small.width as usize;
     let sh = work_small.height as usize;
     let mut sgray = vec![0u8; sw * sh];
@@ -605,12 +610,8 @@ pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
         let dilated = dilate_3x3(&edges, sw, sh);
         collect_filtered_boxes(
             extract_cc_boxes(&dilated, sw, sh, true),
-            scale_back_small,
             CandidateSource::Contour,
-            orig_w,
-            orig_h,
-            min_h,
-            max_h,
+            small_ctx,
             &mut candidates,
         );
     }

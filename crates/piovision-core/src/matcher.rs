@@ -61,7 +61,7 @@ pub fn dot_336(a: &[f32], b: &[f32]) -> f32 {
     let mut s5 = 0.0f32;
     let mut s6 = 0.0f32;
     let mut s7 = 0.0f32;
-    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
         s0 += ca[0] * cb[0];
         s1 += ca[1] * cb[1];
         s2 += ca[2] * cb[2];
@@ -109,7 +109,7 @@ fn inner_rgb_and_gray_sad(a_full: &[u8], b_full: &[u8]) -> (u64, u64) {
 
         let mut row_rgb = 0u32;
         let mut row_gray = 0u32;
-        for (pa, pb) in ra.chunks_exact(3).zip(rb.chunks_exact(3)) {
+        for (pa, pb) in ra.as_chunks::<3>().0.iter().zip(rb.as_chunks::<3>().0.iter()) {
             let dr = (pa[0] as i32 - pb[0] as i32).unsigned_abs();
             let dg = (pa[1] as i32 - pb[1] as i32).unsigned_abs();
             let db = (pa[2] as i32 - pb[2] as i32).unsigned_abs();
@@ -155,7 +155,7 @@ pub fn match_candidate_variant(
         return None;
     }
 
-    let (cx, cy, cw, ch) = crop_rect;
+    let (_, _, cw, ch) = crop_rect;
     if cw < 4 || ch < 4 {
         return None;
     }
@@ -164,12 +164,8 @@ pub fn match_candidate_variant(
     resize_rgb_cropped_into(
         &mut scratch.resizer,
         image,
-        cx,
-        cy,
-        cw,
-        ch,
-        FINE_W,
-        FINE_H,
+        crop_rect,
+        (FINE_W, FINE_H),
         &mut scratch.fine_full,
         ResizeAlg::Convolution(FilterType::Bilinear),
     );
@@ -182,7 +178,13 @@ pub fn match_candidate_variant(
 
     // Stage 1: scan all cards in L2-cache-resident coarse_inner.
     scratch.coarse_scores.clear();
-    for (idx, tmpl) in index.coarse_inner.chunks_exact(COARSE_LEN).enumerate() {
+    for (idx, tmpl) in index
+        .coarse_inner
+        .as_chunks::<COARSE_LEN>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let sim = dot_336(&scratch.coarse_vec, tmpl);
         scratch.coarse_scores.push((sim, idx));
     }
