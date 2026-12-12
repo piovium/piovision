@@ -940,9 +940,13 @@
     let copyJsonTimer = null;
 
     let worker = null;
-    let wasmState = "idle"; // "idle" | "loading" | "ready" | "unavailable"
+    let wasmState = "idle"; // "idle" | "preloading" | "loading" | "ready" | "unavailable"
     let wasmInitPromise = null;
+    let resolveWasmInit = null;
+    let templatesRequested = false;
     let nextJobId = 1;
+    let activeSubmissionId = 0;
+    let activeFetchController = null;
     const pendingJobs = new Map();
 
     const $ = (id) => document.getElementById(id);
@@ -1024,63 +1028,101 @@
       }
     }
 
-    function initWasmWorker(endpoint, templatesVersion) {
-      if (wasmInitPromise) return wasmInitPromise;
+    function finishWasmInit(ok) {
+      if (resolveWasmInit) {
+        const done = resolveWasmInit;
+        resolveWasmInit = null;
+        done(ok);
+      }
+    }
+
+    function ensureWorkerCreated() {
+      if (worker) return worker;
       if (typeof Worker === "undefined" || typeof WebAssembly === "undefined") {
         wasmState = "unavailable";
         renderStatusPill();
+        return null;
+      }
+      if (!wasmInitPromise) {
+        wasmInitPromise = new Promise((resolve) => {
+          resolveWasmInit = resolve;
+        });
+      }
+      try {
+        worker = new Worker("/assets/__WORKER_HASH__/worker.js", { type: "module" });
+        worker.onmessage = (event) => {
+          const msg = event.data;
+          if (!msg) return;
+          if (msg.type === "ready") {
+            wasmState = "ready";
+            lastStatus = { state: "ready", total: msg.cards || lastStatus.total };
+            renderStatusPill();
+            finishWasmInit(true);
+          } else if (msg.type === "init_error") {
+            wasmState = "unavailable";
+            if (lastStatus.state === "loading_wasm") {
+              lastStatus = { state: "ready", total: lastStatus.total };
+            }
+            renderStatusPill();
+            finishWasmInit(false);
+          } else if (msg.type === "result") {
+            const job = pendingJobs.get(msg.id);
+            if (job) {
+              pendingJobs.delete(msg.id);
+              if (msg.ok) job.resolve(msg.data);
+              else job.reject(msg.error);
+            }
+          }
+        };
+        worker.onerror = () => {
+          wasmState = "unavailable";
+          if (worker) {
+            try { worker.terminate(); } catch {}
+            worker = null;
+          }
+          if (lastStatus.state === "loading_wasm") {
+            lastStatus = { state: "ready", total: lastStatus.total };
+          }
+          renderStatusPill();
+          finishWasmInit(false);
+          for (const job of pendingJobs.values()) {
+            job.reject({ error: "wasm_not_ready", message: "WASM worker crashed" });
+          }
+          pendingJobs.clear();
+        };
+        return worker;
+      } catch {
+        wasmState = "unavailable";
+        renderStatusPill();
+        finishWasmInit(false);
+        return null;
+      }
+    }
+
+    function preloadWasmWorker() {
+      const w = ensureWorkerCreated();
+      if (!w) return;
+      if (wasmState === "idle") {
+        wasmState = "preloading";
+        w.postMessage({ type: "preload" });
+      }
+    }
+
+    function initWasmWorker(endpoint, templatesVersion) {
+      if (wasmState === "unavailable") {
         return Promise.resolve(false);
       }
-
-      wasmState = "loading";
-      lastStatus = { state: "loading_wasm", total: lastStatus.total };
-      renderStatusPill();
-
-      wasmInitPromise = new Promise((resolve) => {
-        try {
-          worker = new Worker("/assets/__WORKER_HASH__/worker.js", { type: "module" });
-          worker.onmessage = (event) => {
-            const msg = event.data;
-            if (!msg) return;
-            if (msg.type === "ready") {
-              wasmState = "ready";
-              lastStatus = { state: "ready", total: msg.cards || lastStatus.total };
-              renderStatusPill();
-              resolve(true);
-            } else if (msg.type === "init_error") {
-              wasmState = "unavailable";
-              lastStatus = { state: "ready", total: lastStatus.total };
-              renderStatusPill();
-              resolve(false);
-            } else if (msg.type === "result") {
-              const job = pendingJobs.get(msg.id);
-              if (job) {
-                pendingJobs.delete(msg.id);
-                if (msg.ok) job.resolve(msg.data);
-                else job.reject(msg.error);
-              }
-            }
-          };
-          worker.onerror = () => {
-            if (wasmState === "loading") {
-              wasmState = "unavailable";
-              lastStatus = { state: "ready", total: lastStatus.total };
-              renderStatusPill();
-              resolve(false);
-            }
-            for (const job of pendingJobs.values()) {
-              job.reject({ isNetworkError: true, message: "WASM worker crashed" });
-            }
-            pendingJobs.clear();
-          };
-          worker.postMessage({ type: "init", endpoint, templatesVersion });
-        } catch {
-          wasmState = "unavailable";
-          lastStatus = { state: "ready", total: lastStatus.total };
-          renderStatusPill();
-          resolve(false);
-        }
-      });
+      const w = ensureWorkerCreated();
+      if (!w) {
+        return Promise.resolve(false);
+      }
+      if (!templatesRequested) {
+        templatesRequested = true;
+        wasmState = "loading";
+        lastStatus = { state: "loading_wasm", total: lastStatus.total };
+        renderStatusPill();
+        w.postMessage({ type: "load_templates", endpoint, templatesVersion });
+      }
       return wasmInitPromise;
     }
 
@@ -1250,34 +1292,63 @@
       $("results").classList.add("visible");
     }
 
+    const MAX_CLIENT_UPLOAD_BYTES = 20 * 1024 * 1024;
+
     async function recognizeInWasm(file) {
-      const buffer = await file.arrayBuffer();
       const id = nextJobId++;
       return new Promise((resolve, reject) => {
         pendingJobs.set(id, { resolve, reject });
-        worker.postMessage({ type: "recognize", id, buffer }, [buffer]);
+        worker.postMessage({ type: "recognize", id, file });
       });
     }
 
     async function submitFile(file) {
       if (!file) return;
+      const submissionId = ++activeSubmissionId;
+      if (activeFetchController) {
+        activeFetchController.abort();
+        activeFetchController = null;
+      }
+
+      if (file.type && !file.type.startsWith("image/")) {
+        showLoading(false);
+        $("results").classList.remove("visible");
+        showError({ error: "image_read_failed" });
+        return;
+      }
+      if (file.size === 0) {
+        showLoading(false);
+        $("results").classList.remove("visible");
+        showError({ error: "empty_upload" });
+        return;
+      }
+      if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+        showLoading(false);
+        $("results").classList.remove("visible");
+        showError({ error: "upload_too_large" });
+        return;
+      }
+
       setPreview(file);
       showLoading(true);
       $("results").classList.remove("visible");
 
-      if (wasmState === "loading" && wasmInitPromise) {
+      if ((wasmState === "loading" || wasmState === "preloading") && wasmInitPromise && templatesRequested) {
         await wasmInitPromise;
       }
+      if (submissionId !== activeSubmissionId) return;
 
       if (wasmState === "ready" && worker) {
         try {
           const data = await recognizeInWasm(file);
+          if (submissionId !== activeSubmissionId) return;
           showLoading(false);
           renderResults(data);
           return;
         } catch (err) {
-          showLoading(false);
+          if (submissionId !== activeSubmissionId) return;
           if (err && err.error && err.error !== "wasm_not_ready") {
+            showLoading(false);
             showError(err);
             return;
           }
@@ -1285,6 +1356,8 @@
         }
       }
 
+      const controller = new AbortController();
+      activeFetchController = controller;
       const form = new FormData();
       form.append("image", file, file.name || "deck.png");
 
@@ -1292,8 +1365,10 @@
         const res = await fetch("/v1/recognize?details=1", {
           method: "POST",
           body: form,
+          signal: controller.signal,
         });
         const data = await res.json();
+        if (submissionId !== activeSubmissionId) return;
         showLoading(false);
         if (!res.ok) {
           showError(data);
@@ -1301,25 +1376,51 @@
         }
         renderResults(data);
       } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (submissionId !== activeSubmissionId) return;
         showLoading(false);
         showError({ isNetworkError: true, message: err.message });
+      } finally {
+        if (activeFetchController === controller) {
+          activeFetchController = null;
+        }
       }
     }
 
-    function copyText(text, btn, labelEl, defaultLabel, doneLabel, timerRef) {
-      navigator.clipboard.writeText(text).then(() => {
-        if (timerRef === "code") clearTimeout(copyTimer);
-        else clearTimeout(copyJsonTimer);
+    async function copyText(text, btn, labelEl, labelKey, doneLabel, timerRef) {
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {}
+      }
+      if (!copied) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          copied = document.execCommand("copy");
+        } catch {}
+        document.body.removeChild(ta);
+      }
+      if (!copied) return;
 
-        labelEl.textContent = doneLabel;
-        btn.classList.add("copied");
-        const id = setTimeout(() => {
-          labelEl.textContent = defaultLabel;
-          btn.classList.remove("copied");
-        }, 1600);
-        if (timerRef === "code") copyTimer = id;
-        else copyJsonTimer = id;
-      });
+      if (timerRef === "code") clearTimeout(copyTimer);
+      else clearTimeout(copyJsonTimer);
+
+      labelEl.textContent = doneLabel;
+      btn.classList.add("copied");
+      const id = setTimeout(() => {
+        labelEl.textContent = t()[labelKey];
+        btn.classList.remove("copied");
+      }, 1600);
+      if (timerRef === "code") copyTimer = id;
+      else copyJsonTimer = id;
     }
 
     // Event bindings
@@ -1401,7 +1502,7 @@
         lastPayload.code,
         $("copyCodeBtn"),
         $("copyCodeLabel"),
-        t().copyCode,
+        "copyCode",
         t().copied,
         "code"
       );
@@ -1418,7 +1519,7 @@
         json,
         $("copyJsonBtn"),
         $("copyJsonBtn"),
-        t().copyJson,
+        "copyJson",
         t().copiedJson,
         "json"
       );
@@ -1426,6 +1527,7 @@
 
     applyPlatformModifier();
     applyLanguage();
+    preloadWasmWorker();
     // Poll readiness until warm on cold container startup
     (async function pollStatus() {
       const ok = await refreshStatus();

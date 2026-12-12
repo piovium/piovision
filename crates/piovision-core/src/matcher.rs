@@ -3,19 +3,19 @@ use fast_image_resize::{FilterType, ResizeAlg, Resizer};
 use crate::detect::CardCandidate;
 use crate::image_io::{RgbImage, resize_rgb_cropped_into};
 use crate::index::{
-    COARSE_LEN, CardAsset, CardKind, FINE_H, FINE_INNER_PIXELS, FINE_INNER_RGB_LEN, FINE_INNER_X0,
+    COARSE_LEN, CardKind, FINE_H, FINE_INNER_PIXELS, FINE_INNER_RGB_LEN, FINE_INNER_X0,
     FINE_INNER_X1, FINE_INNER_Y0, FINE_INNER_Y1, FINE_RGB_LEN, FINE_W, TemplateIndex,
-    extract_coarse_from_fine_full,
+    extract_coarse_from_fine_full, extract_inner_gray_from_fine_full,
 };
 
 const COARSE_TOP_K: usize = 16;
 const CROP_MARGINS: [f64; 4] = [0.0, 0.02, 0.05, 0.08];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct MatchResult {
     pub candidate: CardCandidate,
     pub card_idx: usize,
-    pub card: CardAsset,
+    pub second_card_idx: usize,
     pub score: f32,
     pub margin: f32,
     pub second_score: f32,
@@ -27,6 +27,7 @@ pub struct MatchScratch {
     pub coarse_vec: [f32; COARSE_LEN],
     pub coarse_rgb: [u8; COARSE_LEN],
     pub fine_full: Vec<u8>,
+    pub fine_inner_gray: Vec<u8>,
     pub coarse_scores: Vec<(f32, usize)>,
 }
 
@@ -37,6 +38,7 @@ impl MatchScratch {
             coarse_vec: [0.0; COARSE_LEN],
             coarse_rgb: [0; COARSE_LEN],
             fine_full: vec![0; FINE_RGB_LEN],
+            fine_inner_gray: vec![0; FINE_INNER_PIXELS],
             coarse_scores: Vec::with_capacity(1024),
         }
     }
@@ -89,41 +91,43 @@ pub fn sum_abs_diff_u8(a: &[u8], b: &[u8]) -> u64 {
     total
 }
 
-/// Computes inner-region RGB SAD and BT.601 luma SAD directly from two 35x60 RGB templates
-/// without storing separate inner_rgb or inner_gray arrays.
+/// Computes full-template RGB SAD and inner-region RGB SAD in a single pass over `b_full`.
 #[inline]
-fn inner_rgb_and_gray_sad(a_full: &[u8], b_full: &[u8]) -> (u64, u64) {
+fn full_and_inner_rgb_sad(a_full: &[u8], b_full: &[u8]) -> (u64, u64) {
     debug_assert_eq!(a_full.len(), FINE_RGB_LEN);
     debug_assert_eq!(b_full.len(), FINE_RGB_LEN);
     let stride = (FINE_W as usize) * 3;
     let x_start = FINE_INNER_X0 * 3;
     let x_end = FINE_INNER_X1 * 3;
 
-    let mut rgb_sad = 0u64;
-    let mut gray_sad = 0u64;
+    let top_bytes = FINE_INNER_Y0 * stride;
+    let bot_bytes = FINE_INNER_Y1 * stride;
+
+    let mut border_sad = sum_abs_diff_u8(&a_full[..top_bytes], &b_full[..top_bytes]);
+    let mut inner_sad = 0u64;
 
     for y in FINE_INNER_Y0..FINE_INNER_Y1 {
         let row_off = y * stride;
-        let ra = &a_full[row_off + x_start..row_off + x_end];
-        let rb = &b_full[row_off + x_start..row_off + x_end];
+        let ra = &a_full[row_off..row_off + stride];
+        let rb = &b_full[row_off..row_off + stride];
 
-        let mut row_rgb = 0u32;
-        let mut row_gray = 0u32;
-        for (pa, pb) in ra.as_chunks::<3>().0.iter().zip(rb.as_chunks::<3>().0.iter()) {
-            let dr = (pa[0] as i32 - pb[0] as i32).unsigned_abs();
-            let dg = (pa[1] as i32 - pb[1] as i32).unsigned_abs();
-            let db = (pa[2] as i32 - pb[2] as i32).unsigned_abs();
-            row_rgb += dr + dg + db;
-
-            let la = (77 * (pa[0] as i32) + 150 * (pa[1] as i32) + 29 * (pa[2] as i32) + 128) >> 8;
-            let lb = (77 * (pb[0] as i32) + 150 * (pb[1] as i32) + 29 * (pb[2] as i32) + 128) >> 8;
-            row_gray += (la - lb).unsigned_abs();
+        let mut row_border = 0u32;
+        for (&x, &y) in ra[..x_start].iter().zip(rb[..x_start].iter()) {
+            row_border += (x as i32 - y as i32).unsigned_abs();
         }
-        rgb_sad += row_rgb as u64;
-        gray_sad += row_gray as u64;
+        let mut row_inner = 0u32;
+        for (&x, &y) in ra[x_start..x_end].iter().zip(rb[x_start..x_end].iter()) {
+            row_inner += (x as i32 - y as i32).unsigned_abs();
+        }
+        for (&x, &y) in ra[x_end..].iter().zip(rb[x_end..].iter()) {
+            row_border += (x as i32 - y as i32).unsigned_abs();
+        }
+        border_sad += row_border as u64;
+        inner_sad += row_inner as u64;
     }
 
-    (rgb_sad, gray_sad)
+    border_sad += sum_abs_diff_u8(&a_full[bot_bytes..], &b_full[bot_bytes..]);
+    (border_sad + inner_sad, inner_sad)
 }
 
 #[inline]
@@ -197,6 +201,7 @@ pub fn match_candidate_variant(
     }
 
     // 2. Stage 2: Fine verification on Top-K only.
+    extract_inner_gray_from_fine_full(&scratch.fine_full, &mut scratch.fine_inner_gray);
     let inv_full_denom = 1.0f32 / ((FINE_RGB_LEN as f32) * 255.0);
     let inv_inner_rgb_denom = 1.0f32 / ((FINE_INNER_RGB_LEN as f32) * 255.0);
     let inv_inner_gray_denom = 1.0f32 / ((FINE_INNER_PIXELS as f32) * 255.0);
@@ -204,13 +209,16 @@ pub fn match_candidate_variant(
     let mut best_score = -1.0f32;
     let mut second_score = -1.0f32;
     let mut best_idx = 0usize;
+    let mut second_idx = 0usize;
 
     for &(coarse_zncc, card_idx) in &scratch.coarse_scores[..k] {
         let rgb_off = card_idx * FINE_RGB_LEN;
+        let gray_off = card_idx * FINE_INNER_PIXELS;
         let tmpl_full = &index.fine_full_rgb[rgb_off..rgb_off + FINE_RGB_LEN];
+        let tmpl_gray = &index.fine_inner_gray[gray_off..gray_off + FINE_INNER_PIXELS];
 
-        let full_sad = sum_abs_diff_u8(&scratch.fine_full, tmpl_full);
-        let (inner_sad, gray_sad) = inner_rgb_and_gray_sad(&scratch.fine_full, tmpl_full);
+        let (full_sad, inner_sad) = full_and_inner_rgb_sad(&scratch.fine_full, tmpl_full);
+        let gray_sad = sum_abs_diff_u8(&scratch.fine_inner_gray, tmpl_gray);
 
         let inner_l1 = 1.0f32 - (inner_sad as f32) * inv_inner_rgb_denom;
         let full_l1 = 1.0f32 - (full_sad as f32) * inv_full_denom;
@@ -220,27 +228,29 @@ pub fn match_candidate_variant(
         let score = inner_l1 * 0.45 + full_l1 * 0.25 + gray_l1 * 0.20 + zncc * 0.10;
         if score > best_score {
             second_score = best_score;
+            second_idx = best_idx;
             best_score = score;
             best_idx = card_idx;
         } else if score > second_score {
             second_score = score;
+            second_idx = card_idx;
         }
     }
 
     if n == 1 {
         second_score = best_score;
+        second_idx = best_idx;
     }
     let margin = best_score - second_score;
     if best_score < 0.58 || margin < 0.015 {
         return None;
     }
 
-    let card = index.cards[best_idx].clone();
-    let kind = card.kind;
+    let kind = index.cards[best_idx].kind;
     Some(MatchResult {
         candidate,
         card_idx: best_idx,
-        card,
+        second_card_idx: second_idx,
         score: best_score,
         margin,
         second_score,
@@ -257,7 +267,7 @@ pub fn match_candidate(
     let (bx, by, bw, bh) = padded_crop_bounds(image, candidate)?;
     let mut best: Option<MatchResult> = None;
 
-    for (i, &margin) in CROP_MARGINS.iter().enumerate() {
+    for &margin in &CROP_MARGINS {
         let crop_rect = if margin == 0.0 {
             (bx, by, bw, bh)
         } else {
@@ -272,7 +282,7 @@ pub fn match_candidate(
         };
 
         if let Some(res) = match_candidate_variant(image, candidate, crop_rect, index, scratch) {
-            let early_exit = i == 0 && res.score >= 0.86 && res.margin >= 0.05;
+            let early_exit = res.score >= 0.86 && res.margin >= 0.05;
             if best.as_ref().is_none_or(|b| res.score > b.score) {
                 best = Some(res);
             }

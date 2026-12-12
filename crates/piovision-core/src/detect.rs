@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use fast_image_resize::{FilterType, ResizeAlg, Resizer};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -190,6 +192,9 @@ struct ComponentBox {
 /// Avoids allocating/scanning a full W*H label array.
 fn extract_cc_boxes(mask: &[u8], w: usize, h: usize, connectivity_8: bool) -> Vec<(i32, i32, i32, i32)> {
     debug_assert_eq!(mask.len(), w * h);
+    if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
+        return Vec::new();
+    }
     let mut runs = Vec::<Run>::with_capacity(4096);
     let mut parent = Vec::<u32>::with_capacity(4096);
     let mut prev_start = 0usize;
@@ -201,7 +206,6 @@ fn extract_cc_boxes(mask: &[u8], w: usize, h: usize, connectivity_8: bool) -> Ve
         let curr_start = runs.len();
         let mut x = 0usize;
         while x < w {
-            // Fast skip zeros via slice position/chunks if sparse, or simple loop (auto-vectorizable).
             if row[x] == 0 {
                 x += 1;
                 continue;
@@ -260,24 +264,29 @@ fn extract_cc_boxes(mask: &[u8], w: usize, h: usize, connectivity_8: bool) -> Ve
         return Vec::new();
     }
 
-    // Flatten DSU in one forward pass (parent[k] <= k always holds).
+    // Flatten DSU in one forward pass (parent[k] <= k always holds) and map roots to compact box IDs.
+    let mut root_to_box = vec![u32::MAX; runs.len()];
+    let mut boxes = Vec::<ComponentBox>::with_capacity(512);
     for i in 0..parent.len() {
         let p = parent[i];
-        parent[i] = parent[p as usize];
+        let root = parent[p as usize];
+        parent[i] = root;
+        if root as usize == i {
+            let box_id = boxes.len() as u32;
+            root_to_box[i] = box_id;
+            boxes.push(ComponentBox {
+                min_x: u16::MAX,
+                min_y: u16::MAX,
+                max_x: 0,
+                max_y: 0,
+                count: 0,
+            });
+        }
     }
 
-    let mut boxes: Vec<ComponentBox> = Vec::with_capacity(runs.len());
-    boxes.resize_with(runs.len(), || ComponentBox {
-        min_x: u16::MAX,
-        min_y: u16::MAX,
-        max_x: 0,
-        max_y: 0,
-        count: 0,
-    });
-
     for (idx, r) in runs.iter().enumerate() {
-        let root = parent[idx] as usize;
-        let b = &mut boxes[root];
+        let box_id = root_to_box[parent[idx] as usize] as usize;
+        let b = &mut boxes[box_id];
         b.min_x = b.min_x.min(r.x0);
         b.max_x = b.max_x.max(r.x1);
         b.min_y = b.min_y.min(r.y);
@@ -296,55 +305,84 @@ fn extract_cc_boxes(mask: &[u8], w: usize, h: usize, connectivity_8: bool) -> Ve
     rects
 }
 
+fn dilate_3x3_into(src: &[u8], tmp: &mut [u8], dst: &mut [u8], w: usize, h: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    for y in 0..h {
+        let row = y * w;
+        let s = &src[row..row + w];
+        let t = &mut tmp[row..row + w];
+        if w == 1 {
+            t[0] = s[0];
+        } else {
+            t[0] = s[0] | s[1];
+            for x in 1..w - 1 {
+                t[x] = s[x - 1] | s[x] | s[x + 1];
+            }
+            t[w - 1] = s[w - 2] | s[w - 1];
+        }
+    }
+    for y in 0..h {
+        let row = y * w;
+        let up = if y > 0 { (y - 1) * w } else { row };
+        let dn = if y + 1 < h { (y + 1) * w } else { row };
+        let r_up = &tmp[up..up + w];
+        let r_mid = &tmp[row..row + w];
+        let r_dn = &tmp[dn..dn + w];
+        let out = &mut dst[row..row + w];
+        for x in 0..w {
+            out[x] = r_up[x] | r_mid[x] | r_dn[x];
+        }
+    }
+}
+
+fn erode_3x3_into(src: &[u8], tmp: &mut [u8], dst: &mut [u8], w: usize, h: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    for y in 0..h {
+        let row = y * w;
+        let s = &src[row..row + w];
+        let t = &mut tmp[row..row + w];
+        if w == 1 {
+            t[0] = s[0];
+        } else {
+            t[0] = s[0] & s[1];
+            for x in 1..w - 1 {
+                t[x] = s[x - 1] & s[x] & s[x + 1];
+            }
+            t[w - 1] = s[w - 2] & s[w - 1];
+        }
+    }
+    for y in 0..h {
+        let row = y * w;
+        let up = if y > 0 { (y - 1) * w } else { row };
+        let dn = if y + 1 < h { (y + 1) * w } else { row };
+        let r_up = &tmp[up..up + w];
+        let r_mid = &tmp[row..row + w];
+        let r_dn = &tmp[dn..dn + w];
+        let out = &mut dst[row..row + w];
+        for x in 0..w {
+            out[x] = r_up[x] & r_mid[x] & r_dn[x];
+        }
+    }
+}
+
 fn dilate_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut tmp = vec![0u8; w * h];
     let mut dst = vec![0u8; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let a = if x > 0 { src[row + x - 1] } else { 0 };
-            let b = src[row + x];
-            let c = if x + 1 < w { src[row + x + 1] } else { 0 };
-            tmp[row + x] = a | b | c;
-        }
-    }
-    for y in 0..h {
-        let row = y * w;
-        let up = if y > 0 { (y - 1) * w } else { row };
-        let dn = if y + 1 < h { (y + 1) * w } else { row };
-        for x in 0..w {
-            dst[row + x] = tmp[up + x] | tmp[row + x] | tmp[dn + x];
-        }
-    }
-    dst
-}
-
-fn erode_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut tmp = vec![0u8; w * h];
-    let mut dst = vec![0u8; w * h];
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let a = if x > 0 { src[row + x - 1] } else { 0 };
-            let b = src[row + x];
-            let c = if x + 1 < w { src[row + x + 1] } else { 0 };
-            tmp[row + x] = a & b & c;
-        }
-    }
-    for y in 0..h {
-        let row = y * w;
-        let up = if y > 0 { (y - 1) * w } else { row };
-        let dn = if y + 1 < h { (y + 1) * w } else { row };
-        for x in 0..w {
-            dst[row + x] = tmp[up + x] & tmp[row + x] & tmp[dn + x];
-        }
-    }
+    dilate_3x3_into(src, &mut tmp, &mut dst, w, h);
     dst
 }
 
 fn morph_close_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let dilated = dilate_3x3(src, w, h);
-    erode_3x3(&dilated, w, h)
+    let mut tmp = vec![0u8; w * h];
+    let mut dilated = vec![0u8; w * h];
+    let mut closed = vec![0u8; w * h];
+    dilate_3x3_into(src, &mut tmp, &mut dilated, w, h);
+    erode_3x3_into(&dilated, &mut tmp, &mut closed, w, h);
+    closed
 }
 
 fn estimate_dominant_canvas_rgb(rgb: &[u8]) -> [u8; 3] {
@@ -386,6 +424,33 @@ fn estimate_dominant_canvas_rgb(rgb: &[u8]) -> [u8; 3] {
         (((idx >> 4) & 0xF) as u8) * 16 + 8,
         ((idx & 0xF) as u8) * 16 + 8,
     ]
+}
+
+fn compute_sobel_grad(gray: &[u8], w: usize, h: usize) -> Vec<u16> {
+    let mut grad = vec![0u16; w * h];
+    if w < 3 || h < 3 {
+        return grad;
+    }
+    for y in 1..h - 1 {
+        let r0 = (y - 1) * w;
+        let r1 = y * w;
+        let r2 = (y + 1) * w;
+        for x in 1..w - 1 {
+            let p00 = gray[r0 + x - 1] as i32;
+            let p01 = gray[r0 + x] as i32;
+            let p02 = gray[r0 + x + 1] as i32;
+            let p10 = gray[r1 + x - 1] as i32;
+            let p12 = gray[r1 + x + 1] as i32;
+            let p20 = gray[r2 + x - 1] as i32;
+            let p21 = gray[r2 + x] as i32;
+            let p22 = gray[r2 + x + 1] as i32;
+
+            let gx = (p02 + 2 * p12 + p22) - (p00 + 2 * p10 + p20);
+            let gy = (p20 + 2 * p21 + p22) - (p00 + 2 * p01 + p02);
+            grad[r1 + x] = (gx.abs() + gy.abs()) as u16;
+        }
+    }
+    grad
 }
 
 fn build_sobel_mask(gray: &[u8], w: usize, h: usize, grad_thresh: i32) -> Vec<u8> {
@@ -432,11 +497,11 @@ fn collect_filtered_boxes(
     }
 }
 
-fn prepare_working_image(image: &RgbImage, target_pixels: f64) -> (RgbImage, f64) {
+fn prepare_working_image(image: &RgbImage, target_pixels: f64) -> (Cow<'_, RgbImage>, f64) {
     let total_pixels = (image.width as f64) * (image.height as f64);
     let scale = (target_pixels / total_pixels.max(1.0)).sqrt().min(1.0);
     if scale >= 0.96 {
-        return (image.clone(), 1.0);
+        return (Cow::Borrowed(image), 1.0);
     }
     let dw = ((image.width as f64) * scale).round().max(1.0) as u32;
     let dh = ((image.height as f64) * scale).round().max(1.0) as u32;
@@ -450,7 +515,7 @@ fn prepare_working_image(image: &RgbImage, target_pixels: f64) -> (RgbImage, f64
         ResizeAlg::Convolution(FilterType::Box),
     );
     let actual_scale_back = (image.width as f64) / (dw as f64);
-    (RgbImage::new(dw, dh, data), actual_scale_back)
+    (Cow::Owned(RgbImage::new(dw, dh, data)), actual_scale_back)
 }
 
 pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
@@ -494,7 +559,7 @@ pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
         if (luma as i32 - bg_luma).abs() >= 26 {
             bg_luma_diff[i] = 1;
         }
-        if max_c > 0 && ((chroma as u32) * 255 / (max_c as u32)) >= 35 {
+        if max_c > 0 && (chroma as u32) * 255 >= (max_c as u32) * 35 {
             sat_mask[i] = 1;
         }
     }
@@ -535,13 +600,12 @@ pub fn detect_card_candidates_fast(image: &RgbImage) -> Vec<CardCandidate> {
     non_max_suppression(&candidates, 0.45)
 }
 
-pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
+pub fn detect_card_candidates_fallback_extra(image: &RgbImage) -> Vec<CardCandidate> {
     let orig_w = image.width as i32;
     let orig_h = image.height as i32;
     let min_h = 42.max(((orig_h as f64) * 0.035) as i32);
     let max_h = ((orig_h as f64) * 0.55) as i32;
 
-    let mut candidates = detect_card_candidates_fast(image);
     let (work, scale_back) = prepare_working_image(image, 650_000.0);
     let ctx = BoxFilterCtx {
         scale_back,
@@ -559,39 +623,43 @@ pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
     for (i, px) in work.data.as_chunks::<3>().0.iter().enumerate() {
         let max_c = px[0].max(px[1]).max(px[2]);
         let min_c = px[0].min(px[1]).min(px[2]);
-        if max_c > 0 && ((max_c - min_c) as u32 * 255 / (max_c as u32)) >= 35 {
+        if max_c > 0 && ((max_c - min_c) as u32) * 255 >= (max_c as u32) * 35 {
             sat_mask[i] = 1;
         }
         if max_c <= 235 {
             val_mask[i] = 1;
         }
-        gray[i] = ((77 * (px[0] as u32) + 150 * (px[1] as u32) + 29 * (px[2] as u32) + 128) >> 8) as u8;
+        gray[i] =
+            ((77 * (px[0] as u32) + 150 * (px[1] as u32) + 29 * (px[2] as u32) + 128) >> 8) as u8;
     }
 
     let sat_closed = morph_close_3x3(&sat_mask, w, h);
     let val_closed = morph_close_3x3(&val_mask, w, h);
 
-    for mask in [&sat_mask, &val_mask, &sat_closed, &val_closed] {
-        collect_filtered_boxes(
-            extract_cc_boxes(mask, w, h, false),
-            CandidateSource::Blob,
-            ctx,
-            &mut candidates,
-        );
-    }
-
-    for thresh in [75, 110, 150, 210] {
-        let edges = build_sobel_mask(&gray, w, h, thresh);
-        let dilated = dilate_3x3(&edges, w, h);
-        for (m, conn) in [(&edges, true), (&dilated, true)] {
-            collect_filtered_boxes(
-                extract_cc_boxes(m, w, h, conn),
-                CandidateSource::Contour,
-                ctx,
-                &mut candidates,
-            );
+    // Compute Sobel gradient magnitude once and threshold into 4 contour masks.
+    let grad = compute_sobel_grad(&gray, w, h);
+    let mut e75 = vec![0u8; w * h];
+    let mut e110 = vec![0u8; w * h];
+    let mut e150 = vec![0u8; w * h];
+    let mut e210 = vec![0u8; w * h];
+    for (i, &g) in grad.iter().enumerate() {
+        if g >= 75 {
+            e75[i] = 1;
+            if g >= 110 {
+                e110[i] = 1;
+                if g >= 150 {
+                    e150[i] = 1;
+                    if g >= 210 {
+                        e210[i] = 1;
+                    }
+                }
+            }
         }
     }
+    let d75 = dilate_3x3(&e75, w, h);
+    let d110 = dilate_3x3(&e110, w, h);
+    let d150 = dilate_3x3(&e150, w, h);
+    let d210 = dilate_3x3(&e210, w, h);
 
     let (work_small, scale_back_small) = prepare_working_image(image, 320_000.0);
     let small_ctx = BoxFilterCtx {
@@ -605,16 +673,67 @@ pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
     let sh = work_small.height as usize;
     let mut sgray = vec![0u8; sw * sh];
     rgb_to_gray_bt601(&work_small.data, &mut sgray);
-    for thresh in [80, 140] {
-        let edges = build_sobel_mask(&sgray, sw, sh, thresh);
-        let dilated = dilate_3x3(&edges, sw, sh);
-        collect_filtered_boxes(
-            extract_cc_boxes(&dilated, sw, sh, true),
-            CandidateSource::Contour,
-            small_ctx,
-            &mut candidates,
-        );
+    let sgrad = compute_sobel_grad(&sgray, sw, sh);
+    let mut se80 = vec![0u8; sw * sh];
+    let mut se140 = vec![0u8; sw * sh];
+    for (i, &g) in sgrad.iter().enumerate() {
+        if g >= 80 {
+            se80[i] = 1;
+            if g >= 140 {
+                se140[i] = 1;
+            }
+        }
+    }
+    let sd80 = dilate_3x3(&se80, sw, sh);
+    let sd140 = dilate_3x3(&se140, sw, sh);
+
+    struct MaskTask<'a> {
+        mask: &'a [u8],
+        mw: usize,
+        mh: usize,
+        conn8: bool,
+        src: CandidateSource,
+        ctx: BoxFilterCtx,
     }
 
+    let tasks = [
+        MaskTask { mask: &sat_mask, mw: w, mh: h, conn8: false, src: CandidateSource::Blob, ctx },
+        MaskTask { mask: &val_mask, mw: w, mh: h, conn8: false, src: CandidateSource::Blob, ctx },
+        MaskTask { mask: &sat_closed, mw: w, mh: h, conn8: false, src: CandidateSource::Blob, ctx },
+        MaskTask { mask: &val_closed, mw: w, mh: h, conn8: false, src: CandidateSource::Blob, ctx },
+        MaskTask { mask: &e75, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &d75, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &e110, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &d110, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &e150, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &d150, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &e210, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &d210, mw: w, mh: h, conn8: true, src: CandidateSource::Contour, ctx },
+        MaskTask { mask: &sd80, mw: sw, mh: sh, conn8: true, src: CandidateSource::Contour, ctx: small_ctx },
+        MaskTask { mask: &sd140, mw: sw, mh: sh, conn8: true, src: CandidateSource::Contour, ctx: small_ctx },
+    ];
+
+    #[cfg(feature = "parallel")]
+    let per_mask: Vec<(CandidateSource, BoxFilterCtx, Vec<RectBox>)> = tasks
+        .into_par_iter()
+        .map(|t| (t.src, t.ctx, extract_cc_boxes(t.mask, t.mw, t.mh, t.conn8)))
+        .collect();
+    #[cfg(not(feature = "parallel"))]
+    let per_mask: Vec<(CandidateSource, BoxFilterCtx, Vec<RectBox>)> = tasks
+        .into_iter()
+        .map(|t| (t.src, t.ctx, extract_cc_boxes(t.mask, t.mw, t.mh, t.conn8)))
+        .collect();
+
+    let mut candidates = Vec::with_capacity(512);
+    for (src, mctx, rects) in per_mask {
+        collect_filtered_boxes(rects, src, mctx, &mut candidates);
+    }
+
+    non_max_suppression(&candidates, 0.45)
+}
+
+pub fn detect_card_candidates_fallback(image: &RgbImage) -> Vec<CardCandidate> {
+    let mut candidates = detect_card_candidates_fast(image);
+    candidates.extend(detect_card_candidates_fallback_extra(image));
     non_max_suppression(&candidates, 0.45)
 }

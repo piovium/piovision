@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -5,11 +7,13 @@ use serde_json::json;
 use web_time::Instant;
 
 use crate::detect::{
-    CandidateSource, CardCandidate, detect_card_candidates_fallback, detect_card_candidates_fast,
-    iou, non_max_suppression,
+    CandidateSource, CardCandidate, detect_card_candidates_fallback_extra,
+    detect_card_candidates_fast, iou, non_max_suppression,
 };
 use crate::error::DeckVisionError;
-use crate::image_io::{RgbImage, decode_image_bytes};
+#[cfg(feature = "decode")]
+use crate::image_io::decode_image_bytes;
+use crate::image_io::{RgbImage, rgba_to_rgb};
 use crate::index::{CardKind, TemplateIndex};
 use crate::matcher::{MatchResult, MatchScratch, match_candidate};
 use crate::share_code::generate_share_code;
@@ -34,6 +38,7 @@ pub struct RecognitionTiming {
     pub candidates_detected: usize,
 }
 
+#[cfg(feature = "decode")]
 pub fn recognize_image_bytes(
     bytes: &[u8],
     index: &TemplateIndex,
@@ -41,6 +46,23 @@ pub fn recognize_image_bytes(
     let t_total = Instant::now();
     let t_decode = Instant::now();
     let image = decode_image_bytes(bytes)?;
+    let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
+    let (output, mut timing) = recognize_rgb_image(&image, index)?;
+    timing.decode_ms = decode_ms;
+    timing.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    Ok((output, timing))
+}
+
+pub fn recognize_rgba_image(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    index: &TemplateIndex,
+) -> Result<(DeckOutput, RecognitionTiming), DeckVisionError> {
+    let t_total = Instant::now();
+    let t_decode = Instant::now();
+    let image = rgba_to_rgb(width, height, rgba)?;
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
 
     let (output, mut timing) = recognize_rgb_image(&image, index)?;
@@ -75,7 +97,7 @@ pub fn recognize_rgb_image(
     raw_matches = expand_grid_matches(image, raw_matches, index);
     timing.grid_ms = t_g.elapsed().as_secs_f64() * 1000.0;
 
-    let fast_result = try_finalize_deck(&raw_matches, &mut timing);
+    let fast_result = try_finalize_deck(&raw_matches, index, &mut timing);
     match fast_result {
         Ok(output) => {
             timing.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -85,23 +107,23 @@ pub fn recognize_rgb_image(
             // Pass 2: Fallback Path (adds multi-threshold Sobel + closed blobs + second scale).
             timing.used_fallback = true;
             let t_det2 = Instant::now();
-            let fallback_candidates = detect_card_candidates_fallback(image);
+            let fallback_candidates = detect_card_candidates_fallback_extra(image);
             timing.detect_ms += t_det2.elapsed().as_secs_f64() * 1000.0;
-            timing.candidates_detected = fallback_candidates.len();
-
-            if fallback_candidates.is_empty() {
-                return Err(DeckVisionError::with_details(
-                    "not_enough_cards",
-                    "No card-like rectangles were detected.",
-                    json!({ "detected": 0 }),
-                ));
-            }
 
             // Only match newly discovered boxes that don't duplicate already matched candidates.
             let new_candidates: Vec<CardCandidate> = fallback_candidates
                 .into_iter()
                 .filter(|c| !fast_candidates.iter().any(|fc| iou(*c, *fc) > 0.85))
                 .collect();
+            timing.candidates_detected = fast_candidates.len() + new_candidates.len();
+
+            if timing.candidates_detected == 0 {
+                return Err(DeckVisionError::with_details(
+                    "not_enough_cards",
+                    "No card-like rectangles were detected.",
+                    json!({ "detected": 0 }),
+                ));
+            }
 
             let t_m2 = Instant::now();
             let extra_matches = match_candidates_parallel(image, &new_candidates, index);
@@ -114,15 +136,58 @@ pub fn recognize_rgb_image(
             combined = expand_grid_matches(image, combined, index);
             timing.grid_ms += t_g2.elapsed().as_secs_f64() * 1000.0;
 
-            let output = try_finalize_deck(&combined, &mut timing)?;
+            let output = try_finalize_deck(&combined, index, &mut timing)?;
             timing.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
             Ok((output, timing))
         }
     }
 }
 
+fn repair_deck_legality(ordered: &mut [MatchResult], index: &TemplateIndex) {
+    for (kind, limit) in [(CardKind::Character, 1usize), (CardKind::Action, 2usize)] {
+        loop {
+            let mut counts: HashMap<i64, usize> = HashMap::with_capacity(ordered.len());
+            for m in ordered.iter().filter(|m| m.kind == kind) {
+                let id = index.cards[m.card_idx].id;
+                *counts.entry(id).or_insert(0) += 1;
+            }
+            let mut best_swap: Option<(usize, usize, f32)> = None;
+            for (slot_idx, m) in ordered.iter().enumerate() {
+                if m.kind != kind {
+                    continue;
+                }
+                let cur_id = index.cards[m.card_idx].id;
+                if counts.get(&cur_id).copied().unwrap_or(0) <= limit {
+                    continue;
+                }
+                if m.second_card_idx == m.card_idx || m.second_score < 0.58 {
+                    continue;
+                }
+                let Some(alt_card) = index.cards.get(m.second_card_idx) else {
+                    continue;
+                };
+                if alt_card.kind != kind {
+                    continue;
+                }
+                if counts.get(&alt_card.id).copied().unwrap_or(0) >= limit {
+                    continue;
+                }
+                if best_swap.is_none_or(|(_, _, margin)| m.margin < margin) {
+                    best_swap = Some((slot_idx, m.second_card_idx, m.margin));
+                }
+            }
+            let Some((slot_idx, alt_idx, _)) = best_swap else {
+                break;
+            };
+            ordered[slot_idx].card_idx = alt_idx;
+            ordered[slot_idx].score = ordered[slot_idx].second_score;
+        }
+    }
+}
+
 fn try_finalize_deck(
     raw_matches: &[MatchResult],
+    index: &TemplateIndex,
     timing: &mut RecognitionTiming,
 ) -> Result<DeckOutput, DeckVisionError> {
     if raw_matches.len() < 33 {
@@ -134,24 +199,19 @@ fn try_finalize_deck(
     }
 
     let t_sel = Instant::now();
-    let ordered = choose_deck_matches(raw_matches)?;
+    let mut ordered = choose_deck_matches(raw_matches)?;
+    repair_deck_legality(&mut ordered, index);
     timing.select_ms += t_sel.elapsed().as_secs_f64() * 1000.0;
 
-    let characters: Vec<&MatchResult> = ordered
-        .iter()
-        .filter(|m| m.card.kind == CardKind::Character)
-        .collect();
-    let actions: Vec<&MatchResult> = ordered
-        .iter()
-        .filter(|m| m.card.kind == CardKind::Action)
-        .collect();
-    if characters.len() != 3 || actions.len() != 30 {
+    let char_count = ordered.iter().filter(|m| m.kind == CardKind::Character).count();
+    let action_count = ordered.iter().filter(|m| m.kind == CardKind::Action).count();
+    if char_count != 3 || action_count != 30 {
         return Err(DeckVisionError::with_details(
             "wrong_card_counts",
             "The image did not resolve to exactly 3 character cards and 30 action cards.",
             json!({
-                "characters": characters.len(),
-                "actions": actions.len(),
+                "characters": char_count,
+                "actions": action_count,
                 "matches": ordered.len(),
             }),
         ));
@@ -159,7 +219,7 @@ fn try_finalize_deck(
 
     let mut share_ids = Vec::with_capacity(33);
     for m in ordered.iter() {
-        share_ids.push(m.card.share_id);
+        share_ids.push(index.cards[m.card_idx].share_id);
     }
 
     let t_sc = Instant::now();
@@ -167,8 +227,14 @@ fn try_finalize_deck(
     timing.share_code_ms += t_sc.elapsed().as_secs_f64() * 1000.0;
 
     Ok(DeckOutput {
-        characters: ordered[..3].iter().map(|m| m.card.id).collect(),
-        cards: ordered[3..].iter().map(|m| m.card.id).collect(),
+        characters: ordered[..3]
+            .iter()
+            .map(|m| index.cards[m.card_idx].id)
+            .collect(),
+        cards: ordered[3..]
+            .iter()
+            .map(|m| index.cards[m.card_idx].id)
+            .collect(),
         code,
     })
 }
@@ -207,8 +273,8 @@ pub fn expand_grid_matches(
     for (kind, expected_count) in [(CardKind::Character, 3usize), (CardKind::Action, 30usize)] {
         let filtered: Vec<MatchResult> = raw_matches
             .iter()
-            .filter(|m| m.card.kind == kind && m.score >= 0.72 && m.margin >= 0.012)
-            .cloned()
+            .filter(|m| m.kind == kind && m.score >= 0.72 && m.margin >= 0.012)
+            .copied()
             .collect();
         inferred.extend(infer_grid_cells_from_matches(&filtered, expected_count));
     }
@@ -392,7 +458,7 @@ fn cluster_match_size(matches: &[MatchResult]) -> Vec<Vec<MatchResult>> {
             let mut hs: Vec<f64> = group.iter().map(|item| item.candidate.h as f64).collect();
             let med_h = median_f64(&mut hs);
             if ((m.candidate.h as f64) - med_h).abs() <= (med_h * 0.25).max(10.0) {
-                group.push(m.clone());
+                group.push(m);
                 placed = true;
                 break;
             }
@@ -414,7 +480,7 @@ fn cluster_match_rows(matches: &[MatchResult], threshold: f64) -> Vec<Vec<MatchR
             let mut ys: Vec<f64> = row.iter().map(|item| item.candidate.y as f64).collect();
             let row_y = median_f64(&mut ys);
             if ((m.candidate.y as f64) - row_y).abs() <= threshold {
-                row.push(m.clone());
+                row.push(m);
                 placed = true;
                 break;
             }
@@ -596,13 +662,13 @@ pub fn choose_deck_matches(raw_matches: &[MatchResult]) -> Result<Vec<MatchResul
     let deduped = dedupe_matches(raw_matches);
     let mut characters: Vec<MatchResult> = deduped
         .iter()
-        .filter(|m| m.card.kind == CardKind::Character)
-        .cloned()
+        .filter(|m| m.kind == CardKind::Character)
+        .copied()
         .collect();
     let mut actions: Vec<MatchResult> = deduped
         .iter()
-        .filter(|m| m.card.kind == CardKind::Action)
-        .cloned()
+        .filter(|m| m.kind == CardKind::Action)
+        .copied()
         .collect();
 
     characters = select_dominant_size_group(&characters, 3);
@@ -760,7 +826,7 @@ pub fn order_matches(matches: &[MatchResult]) -> Vec<MatchResult> {
         for row in &mut rows {
             let row_y = row.iter().map(|x| x.candidate.cy()).sum::<f64>() / (row.len() as f64);
             if (m.candidate.cy() - row_y).abs() <= row_threshold {
-                row.push(m.clone());
+                row.push(m);
                 placed = true;
                 break;
             }
@@ -903,15 +969,6 @@ mod tests {
 
     #[test]
     fn grid_inference_ignores_outlier_column() {
-        let card = CardAsset {
-            id: 1,
-            share_id: 1,
-            kind: CardKind::Action,
-            name: "A".into(),
-            english_name: "A".into(),
-            card_face: "A".into(),
-            image_path: "A.png".into(),
-        };
         let mut matches = Vec::new();
         for row in 0..5 {
             for col in 0..6 {
@@ -924,7 +981,7 @@ mod tests {
                         source: CandidateSource::Contour,
                     },
                     card_idx: 0,
-                    card: card.clone(),
+                    second_card_idx: 0,
                     score: 0.9,
                     margin: 0.1,
                     second_score: 0.8,
@@ -941,7 +998,7 @@ mod tests {
                 source: CandidateSource::Contour,
             },
             card_idx: 0,
-            card: card.clone(),
+            second_card_idx: 0,
             score: 0.85,
             margin: 0.05,
             second_score: 0.8,
@@ -954,15 +1011,6 @@ mod tests {
 
     #[test]
     fn spatial_selection_removes_unsupported_edge_column() {
-        let card = CardAsset {
-            id: 1,
-            share_id: 1,
-            kind: CardKind::Action,
-            name: "A".into(),
-            english_name: "A".into(),
-            card_face: "A".into(),
-            image_path: "A.png".into(),
-        };
         let mut matches = Vec::new();
         for row in 0..5 {
             for col in 0..6 {
@@ -975,7 +1023,7 @@ mod tests {
                         source: CandidateSource::Contour,
                     },
                     card_idx: 0,
-                    card: card.clone(),
+                    second_card_idx: 0,
                     score: 0.9,
                     margin: 0.1,
                     second_score: 0.8,
@@ -993,7 +1041,7 @@ mod tests {
                     source: CandidateSource::Contour,
                 },
                 card_idx: 0,
-                card: card.clone(),
+                second_card_idx: 0,
                 score: 0.85,
                 margin: 0.05,
                 second_score: 0.8,

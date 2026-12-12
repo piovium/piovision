@@ -5,16 +5,17 @@ edition = "2024"
 description = "High-performance SIMD Genius Invokation TCG deck recognition engine."
 
 [features]
-default = ["parallel"]
+default = ["parallel", "decode"]
 parallel = ["dep:rayon"]
+decode = ["dep:image", "dep:zune-jpeg"]
 
 [dependencies]
 aho-corasick = "1.1"
 base64 = "0.22"
 fast_image_resize = "5.1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"], optional = true }
 rayon = { version = "1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 web-time = "1.1"
-zune-jpeg = "0.5"
+zune-jpeg = { version = "0.5", optional = true }

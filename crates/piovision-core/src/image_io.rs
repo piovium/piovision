@@ -1,3 +1,4 @@
+#[cfg(feature = "decode")]
 use std::path::Path;
 
 use fast_image_resize::{
@@ -5,12 +6,16 @@ use fast_image_resize::{
     images::{Image, ImageRef},
 };
 use serde_json::json;
+#[cfg(feature = "decode")]
 use zune_jpeg::{
     JpegDecoder,
-    zune_core::{colorspace::ColorSpace, options::DecoderOptions},
+    zune_core::{colorspace::ColorSpace as JpegColorSpace, options::DecoderOptions as JpegDecoderOptions},
 };
 
 use crate::error::DeckVisionError;
+
+pub const MAX_IMAGE_DIM: usize = 16_384;
+pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
 #[derive(Debug, Clone)]
 pub struct RgbImage {
@@ -61,6 +66,66 @@ impl RgbImage {
     }
 }
 
+pub fn rgba_to_rgb(width: u32, height: u32, rgba: &[u8]) -> Result<RgbImage, DeckVisionError> {
+    if width == 0 || height == 0 {
+        return Err(DeckVisionError::new(
+            "image_read_failed",
+            "Input image dimensions must be positive.",
+        ));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| DeckVisionError::new("image_read_failed", "Image dimensions overflow."))?;
+    if (pixels as u64) > MAX_IMAGE_PIXELS
+        || (width as usize) > MAX_IMAGE_DIM
+        || (height as usize) > MAX_IMAGE_DIM
+    {
+        return Err(DeckVisionError::with_details(
+            "image_read_failed",
+            "Input image exceeds maximum supported dimensions.",
+            json!({ "width": width, "height": height }),
+        ));
+    }
+    let expected = pixels
+        .checked_mul(4)
+        .ok_or_else(|| DeckVisionError::new("image_read_failed", "Image dimensions overflow."))?;
+    if rgba.len() != expected {
+        return Err(DeckVisionError::with_details(
+            "image_read_failed",
+            "RGBA pixel buffer length does not match dimensions.",
+            json!({ "expected": expected, "actual": rgba.len() }),
+        ));
+    }
+    let mut rgb = vec![0u8; pixels * 3];
+    for (src, dst) in rgba.as_chunks::<4>().0.iter().zip(rgb.as_chunks_mut::<3>().0.iter_mut()) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Ok(RgbImage::new(width, height, rgb))
+}
+
+#[cfg(feature = "decode")]
+fn check_image_bounds(w: usize, h: usize) -> Result<(), DeckVisionError> {
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(DeckVisionError::with_details(
+            "image_read_failed",
+            "Input image exceeds maximum supported dimensions.",
+            json!({ "width": w, "height": h }),
+        ));
+    }
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if pixels > MAX_IMAGE_PIXELS {
+        return Err(DeckVisionError::with_details(
+            "image_read_failed",
+            "Input image exceeds maximum supported pixel count.",
+            json!({ "width": w, "height": h, "pixels": pixels }),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "decode")]
 pub fn load_image_file(path: &Path) -> Result<RgbImage, DeckVisionError> {
     if !path.exists() {
         return Err(DeckVisionError::with_details(
@@ -79,6 +144,7 @@ pub fn load_image_file(path: &Path) -> Result<RgbImage, DeckVisionError> {
     decode_image_bytes(&bytes)
 }
 
+#[cfg(feature = "decode")]
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, DeckVisionError> {
     if bytes.is_empty() {
         return Err(DeckVisionError::new(
@@ -90,21 +156,62 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, DeckVisionError> {
     // Fast path for JPEG via zune-jpeg (SIMD IDCT & YCbCr->RGB).
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         let orientation = parse_jpeg_exif_orientation(bytes).unwrap_or(1);
-        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+        let options = JpegDecoderOptions::default()
+            .jpeg_set_out_colorspace(JpegColorSpace::RGB)
+            .set_max_width(MAX_IMAGE_DIM)
+            .set_max_height(MAX_IMAGE_DIM);
         let mut decoder = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options);
-        if let Ok(pixels) = decoder.decode()
+        if decoder.decode_headers().is_ok()
             && let Some((w, h)) = decoder.dimensions()
         {
-            let expected_len = w * h * 3;
-            if pixels.len() == expected_len {
-                let img = RgbImage::new(w as u32, h as u32, pixels);
-                return Ok(apply_exif_orientation(img, orientation));
+            check_image_bounds(w, h)?;
+            if let Ok(pixels) = decoder.decode() {
+                let expected_len = w * h * 3;
+                if pixels.len() == expected_len {
+                    let img = RgbImage::new(w as u32, h as u32, pixels);
+                    return Ok(apply_exif_orientation(img, orientation));
+                }
             }
         }
     }
 
-    // Fallback (and PNG / WebP / BMP).
-    let dyn_img = image::load_from_memory(bytes).map_err(|e| {
+    // Fallback (and PNG / WebP / BMP / exotic JPEG).
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| {
+            DeckVisionError::with_details(
+                "image_read_failed",
+                "Input image could not be read as an image.",
+                json!({ "cause": e.to_string() }),
+            )
+        })?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM as u32);
+    limits.max_image_height = Some(MAX_IMAGE_DIM as u32);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
+    reader.limits(limits.clone());
+
+    let (w, h) = reader.into_dimensions().map_err(|e| {
+        DeckVisionError::with_details(
+            "image_read_failed",
+            "Input image could not be read as an image.",
+            json!({ "cause": e.to_string() }),
+        )
+    })?;
+    check_image_bounds(w as usize, h as usize)?;
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| {
+            DeckVisionError::with_details(
+                "image_read_failed",
+                "Input image could not be read as an image.",
+                json!({ "cause": e.to_string() }),
+            )
+        })?;
+    reader.limits(limits);
+
+    let dyn_img = reader.decode().map_err(|e| {
         DeckVisionError::with_details(
             "image_read_failed",
             "Input image could not be read as an image.",
@@ -116,11 +223,12 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, DeckVisionError> {
     } else {
         1
     };
-    let rgb = dyn_img.to_rgb8();
+    let rgb = dyn_img.into_rgb8();
     let img = RgbImage::new(rgb.width(), rgb.height(), rgb.into_raw());
     Ok(apply_exif_orientation(img, orientation))
 }
 
+#[cfg(feature = "decode")]
 pub fn encode_png_bytes(img: &RgbImage) -> Vec<u8> {
     use image::ImageEncoder;
     let mut out = Vec::new();
@@ -129,6 +237,23 @@ pub fn encode_png_bytes(img: &RgbImage) -> Vec<u8> {
         .write_image(&img.data, img.width, img.height, image::ExtendedColorType::Rgb8)
         .expect("png encode succeeds");
     out
+}
+
+#[cfg(feature = "decode")]
+pub fn encode_jpeg_bytes(img: &RgbImage, quality: u8) -> Result<Vec<u8>, DeckVisionError> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .write_image(&img.data, img.width, img.height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| {
+            DeckVisionError::with_details(
+                "asset_cache_invalid",
+                "Failed to encode JPEG template atlas.",
+                json!({ "cause": e.to_string() }),
+            )
+        })?;
+    Ok(out)
 }
 
 pub fn resize_rgb_into(
@@ -198,6 +323,7 @@ pub fn rgb_to_gray_bt601(rgb: &[u8], out: &mut [u8]) {
     }
 }
 
+#[cfg(feature = "decode")]
 fn parse_jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
@@ -233,6 +359,7 @@ fn parse_jpeg_exif_orientation(bytes: &[u8]) -> Option<u16> {
     None
 }
 
+#[cfg(feature = "decode")]
 fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     if tiff.len() < 8 {
         return None;
@@ -278,6 +405,7 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
+#[cfg(feature = "decode")]
 fn apply_exif_orientation(img: RgbImage, orientation: u16) -> RgbImage {
     if orientation <= 1 || orientation > 8 {
         return img;
@@ -370,5 +498,19 @@ fn apply_exif_orientation(img: RgbImage, orientation: u16) -> RgbImage {
             RgbImage::new(img.height, img.width, out)
         }
         _ => img,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_to_rgb_rejects_oversized_dimensions() {
+        let err = rgba_to_rgb((MAX_IMAGE_DIM as u32) + 1, 1, &[]).unwrap_err();
+        assert_eq!(err.code(), "image_read_failed");
+
+        let err = rgba_to_rgb(8000, 8000, &[]).unwrap_err();
+        assert_eq!(err.code(), "image_read_failed");
     }
 }

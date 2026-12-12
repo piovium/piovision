@@ -1,7 +1,5 @@
-use std::collections::HashMap;
-
-use piovision_core::index::{CardAsset, TemplateIndex};
-use piovision_core::recognize::{RecognitionTiming, recognize_image_bytes};
+use piovision_core::index::TemplateIndex;
+use piovision_core::recognize::{RecognitionTiming, recognize_rgba_image};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -24,6 +22,12 @@ struct WasmRecognitionResponse {
     timing: RecognitionTiming,
 }
 
+fn error_to_js(err: &piovision_core::error::DeckVisionError) -> JsValue {
+    let payload = serde_json::to_string(err)
+        .unwrap_or_else(|_| format!(r#"{{"error":"{}","message":"{}"}}"#, err.error, err.message));
+    JsValue::from_str(&payload)
+}
+
 #[wasm_bindgen]
 pub struct WasmEngine {
     index: TemplateIndex,
@@ -32,13 +36,17 @@ pub struct WasmEngine {
 
 #[wasm_bindgen]
 impl WasmEngine {
-    #[wasm_bindgen(constructor)]
-    pub fn new(templates_bytes: &[u8], endpoint: String) -> Result<WasmEngine, JsValue> {
-        let index = TemplateIndex::from_bytes(templates_bytes).map_err(|err| {
-            let payload = serde_json::to_string(&err)
-                .unwrap_or_else(|_| format!(r#"{{"error":"{}","message":"{}"}}"#, err.error, err.message));
-            JsValue::from_str(&payload)
-        })?;
+    #[wasm_bindgen]
+    pub fn from_atlas(
+        meta_json: &[u8],
+        atlas_rgba: &[u8],
+        atlas_w: u32,
+        atlas_h: u32,
+        cols: u32,
+        endpoint: String,
+    ) -> Result<WasmEngine, JsValue> {
+        let index = TemplateIndex::from_atlas_rgba(meta_json, atlas_rgba, atlas_w, atlas_h, cols)
+            .map_err(|err| error_to_js(&err))?;
         Ok(Self {
             index,
             endpoint: endpoint.trim_end_matches('/').to_owned(),
@@ -51,17 +59,21 @@ impl WasmEngine {
     }
 
     #[wasm_bindgen]
-    pub fn recognize_json(&self, image_bytes: &[u8]) -> Result<String, JsValue> {
-        let (output, timing) = recognize_image_bytes(image_bytes, &self.index).map_err(|err| {
-            let payload = serde_json::to_string(&err)
-                .unwrap_or_else(|_| format!(r#"{{"error":"{}","message":"{}"}}"#, err.error, err.message));
-            JsValue::from_str(&payload)
-        })?;
+    pub fn recognize_rgba_json(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        decode_ms: f64,
+    ) -> Result<String, JsValue> {
+        let (output, mut timing) = recognize_rgba_image(width, height, rgba, &self.index)
+            .map_err(|err| error_to_js(&err))?;
+        let extra_decode = decode_ms.max(0.0);
+        timing.decode_ms += extra_decode;
+        timing.total_ms += extra_decode;
 
-        let by_id: HashMap<i64, &CardAsset> =
-            self.index.cards.iter().map(|c| (c.id, c)).collect();
         let to_detail = |id: i64| -> CardDetail {
-            if let Some(card) = by_id.get(&id) {
+            if let Some(card) = self.index.card_by_id(id) {
                 let english_name = if card.english_name.is_empty() {
                     card.name.clone()
                 } else {

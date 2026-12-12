@@ -56,7 +56,10 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum AssetsAction {
-    Refresh,
+    Refresh {
+        #[arg(long)]
+        force: bool,
+    },
     Info,
 }
 
@@ -113,8 +116,8 @@ async fn async_main() -> ExitCode {
         Commands::Assets { action } => {
             let store = AssetStore::new(endpoint, cache_dir);
             match action {
-                AssetsAction::Refresh => match store.refresh().await {
-                    Ok((cards, _idx)) => {
+                AssetsAction::Refresh { force } => match store.refresh(force).await {
+                    Ok((cards, _idx, _bin)) => {
                         let info = store.info();
                         println!(
                             "{}",
@@ -215,7 +218,10 @@ async fn async_main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+            {
                 eprintln!("server error: {e}");
                 return ExitCode::from(2);
             }
@@ -325,5 +331,27 @@ async fn async_main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
     }
 }

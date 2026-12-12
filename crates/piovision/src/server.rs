@@ -1,20 +1,22 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use piovision_core::error::DeckVisionError;
-use piovision_core::index::{CardAsset, TemplateIndex};
+use piovision_core::index::{CardKind, TemplateIndex};
 use piovision_core::recognize::{RecognitionTiming, recognize_image_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha1::{Digest, Sha1};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const WORKER_JS: &str = include_str!("../web/worker.js");
@@ -158,12 +160,76 @@ pub fn read_max_upload_bytes() -> usize {
         .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES)
 }
 
+pub struct LoadedTemplates {
+    pub index: Arc<TemplateIndex>,
+    pub raw_bytes: Bytes,
+    pub hash: String,
+    pub characters: usize,
+    pub actions: usize,
+}
+
+impl LoadedTemplates {
+    pub fn from_index_and_bytes(index: Arc<TemplateIndex>, bytes: Vec<u8>) -> Self {
+        let hash = compute_hash(&bytes);
+        let characters = index
+            .cards
+            .iter()
+            .filter(|c| c.kind == CardKind::Character)
+            .count();
+        let actions = index.cards.len().saturating_sub(characters);
+        Self {
+            index,
+            raw_bytes: Bytes::from(bytes),
+            hash,
+            characters,
+            actions,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_index(index: Arc<TemplateIndex>) -> Self {
+        let bytes = index.to_bytes().unwrap_or_default();
+        Self::from_index_and_bytes(index, bytes)
+    }
+
+    fn asset_info(&self, store: &AssetStore) -> AssetInfo {
+        AssetInfo {
+            endpoint: store.endpoint.clone(),
+            cache_dir: store.cache_dir.to_string_lossy().into_owned(),
+            metadata_cached: true,
+            templates_cached: true,
+            images_cached: self.index.cards.len(),
+            characters: self.characters,
+            actions: self.actions,
+        }
+    }
+}
+
+fn empty_asset_info(store: &AssetStore) -> AssetInfo {
+    AssetInfo {
+        endpoint: store.endpoint.clone(),
+        cache_dir: store.cache_dir.to_string_lossy().into_owned(),
+        metadata_cached: false,
+        templates_cached: false,
+        images_cached: 0,
+        characters: 0,
+        actions: 0,
+    }
+}
+
+fn default_recognize_permits() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: ServerSettings,
-    pub index: Arc<ArcSwap<Option<Arc<TemplateIndex>>>>,
-    pub templates_hash: Arc<ArcSwap<Option<String>>>,
+    pub loaded: Arc<ArcSwap<Option<Arc<LoadedTemplates>>>>,
     pub asset_lock: Arc<Mutex<()>>,
+    pub recognize_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -212,6 +278,20 @@ impl RecognizeQuery {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RefreshQuery {
+    force: Option<String>,
+}
+
+impl RefreshQuery {
+    fn wants_force(&self) -> bool {
+        matches!(
+            self.force.as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        )
+    }
+}
+
 #[derive(Serialize)]
 struct CardDetail {
     id: i64,
@@ -241,27 +321,31 @@ pub fn create_app_for_server(settings: ServerSettings) -> Router {
 }
 
 fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
-    let (initial_index, initial_hash) = {
+    let initial_loaded = {
         let store = settings.store();
-        match store.load_cached_template_index_sync() {
-            Ok(idx) => {
-                let hash = compute_templates_hash_sync(&store.templates_path, &idx);
-                (Some(Arc::new(idx)), hash)
-            }
-            Err(_) => (None, None),
+        match store.load_cached_template_index_with_bytes_sync() {
+            Ok((idx, bytes)) => Some(Arc::new(LoadedTemplates::from_index_and_bytes(
+                Arc::new(idx),
+                bytes,
+            ))),
+            Err(_) => None,
         }
     };
 
     let state = AppState {
         settings: settings.clone(),
-        index: Arc::new(ArcSwap::from_pointee(initial_index)),
-        templates_hash: Arc::new(ArcSwap::from_pointee(initial_hash)),
+        loaded: Arc::new(ArcSwap::from_pointee(initial_loaded)),
         asset_lock: Arc::new(Mutex::new(())),
+        recognize_semaphore: Arc::new(Semaphore::new(default_recognize_permits())),
     };
 
-    if warmup_if_missing && state.index.load().is_none() {
+    if warmup_if_missing && state.loaded.load().is_none() {
         spawn_background_warmup(state.clone());
     }
+
+    let compression = CompressionLayer::new().compress_when(
+        DefaultPredicate::new().and(NotForContentType::new("application/octet-stream")),
+    );
 
     Router::new()
         .route("/", get(index_page))
@@ -284,12 +368,13 @@ fn build_router(settings: ServerSettings, warmup_if_missing: bool) -> Router {
             post(recognize_handler)
                 .layer(DefaultBodyLimit::max(settings.max_upload_bytes + 512 * 1024)),
         )
+        .layer(compression)
         .with_state(state)
 }
 
 fn spawn_background_warmup(state: AppState) {
     tokio::spawn(async move {
-        if let Err(err) = ensure_index_loaded(&state).await {
+        if let Err(err) = ensure_loaded(&state).await {
             eprintln!("background asset warmup failed: {err}");
         }
     });
@@ -496,81 +581,19 @@ async fn favicon_svg_versioned(Path(hash): Path<String>, headers: HeaderMap) -> 
     )
 }
 
-fn compute_templates_hash_sync(templates_path: &std::path::Path, index: &TemplateIndex) -> Option<String> {
-    if templates_path.exists()
-        && let Ok(disk) = std::fs::read(templates_path)
-    {
-        return Some(compute_hash(&disk));
-    }
-    index.to_bytes().ok().map(|b| compute_hash(&b))
-}
-
-async fn resolve_templates_hash(state: &AppState) -> Option<String> {
-    if let Some(hash) = state.templates_hash.load().as_ref() {
-        return Some(hash.clone());
-    }
-    let idx = state.index.load().as_ref().as_ref().map(Arc::clone)?;
-    let templates_path = state.settings.store().templates_path;
-    let hash = tokio::task::spawn_blocking(move || compute_templates_hash_sync(&templates_path, &idx))
-        .await
-        .ok()
-        .flatten()?;
-    state.templates_hash.store(Arc::new(Some(hash.clone())));
-    Some(hash)
-}
-
-async fn load_templates_bytes(
-    state: &AppState,
-    index: Arc<TemplateIndex>,
-) -> Result<Vec<u8>, DeckVisionError> {
-    let templates_path = state.settings.store().templates_path;
-    match tokio::task::spawn_blocking(move || {
-        if templates_path.exists()
-            && let Ok(disk) = std::fs::read(&templates_path)
-        {
-            return Ok(disk);
-        }
-        index.to_bytes()
-    })
-    .await
-    {
-        Ok(res) => res,
-        Err(e) => Err(DeckVisionError::with_details(
-            "internal_server_error",
-            "Failed to load template binary.",
-            json!({ "cause": e.to_string() }),
-        )),
-    }
-}
-
 async fn templates_bin(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let index = match ensure_index_loaded(&state).await {
-        Ok(idx) => idx,
+    let loaded = match ensure_loaded(&state).await {
+        Ok(l) => l,
         Err(err) => return error_response(err),
     };
 
-    if let Some(cur) = resolve_templates_hash(&state).await {
-        let etag = format_etag(&cur);
-        if if_none_match_hits(&headers, &etag) {
-            return not_modified_response(&etag, REVALIDATE_CACHE_CONTROL);
-        }
-    }
-
-    let bytes = match load_templates_bytes(&state, index).await {
-        Ok(b) => b,
-        Err(err) => return error_response(err),
-    };
-
-    let hash = compute_hash(&bytes);
-    let etag = format_etag(&hash);
-    state.templates_hash.store(Arc::new(Some(hash)));
-
+    let etag = format_etag(&loaded.hash);
     serve_cached_asset(
         &headers,
         "application/octet-stream",
         REVALIDATE_CACHE_CONTROL,
         &etag,
-        bytes,
+        loaded.raw_bytes.clone(),
     )
 }
 
@@ -599,42 +622,22 @@ async fn templates_bin_versioned(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    let index = match ensure_index_loaded(&state).await {
-        Ok(idx) => idx,
+    let loaded = match ensure_loaded(&state).await {
+        Ok(l) => l,
         Err(err) => return error_response(err),
     };
 
-    if let Some(cur) = resolve_templates_hash(&state).await {
-        if hash != cur {
-            return templates_redirect_response(&cur);
-        }
-        let etag = format_etag(&cur);
-        if if_none_match_hits(&headers, &etag) {
-            return not_modified_response(&etag, IMMUTABLE_CACHE_CONTROL);
-        }
+    if hash != loaded.hash {
+        return templates_redirect_response(&loaded.hash);
     }
 
-    let bytes = match load_templates_bytes(&state, index).await {
-        Ok(b) => b,
-        Err(err) => return error_response(err),
-    };
-
-    let actual_hash = compute_hash(&bytes);
-    state
-        .templates_hash
-        .store(Arc::new(Some(actual_hash.clone())));
-
-    if hash != actual_hash {
-        return templates_redirect_response(&actual_hash);
-    }
-
-    let etag = format_etag(&actual_hash);
+    let etag = format_etag(&loaded.hash);
     serve_cached_asset(
         &headers,
         "application/octet-stream",
         IMMUTABLE_CACHE_CONTROL,
         &etag,
-        bytes,
+        loaded.raw_bytes.clone(),
     )
 }
 
@@ -667,66 +670,67 @@ async fn healthz() -> Response {
 
 async fn readyz(State(state): State<AppState>) -> Response {
     let store = state.settings.store();
-    let info = store.info();
-    if store.is_ready() {
-        let templates_version = resolve_templates_hash(&state).await;
-        no_store_json(
+    if let Some(loaded) = state.loaded.load().as_ref() {
+        let info = loaded.asset_info(&store);
+        return no_store_json(
             StatusCode::OK,
             &ReadyResponse {
                 ok: true,
-                templates_version,
+                templates_version: Some(loaded.hash.clone()),
                 info,
             },
-        )
-    } else {
-        error_response(DeckVisionError::with_details(
-            "asset_cache_not_ready",
-            "Asset metadata and template cache are not ready.",
-            json!({
-                "ok": false,
-                "endpoint": info.endpoint,
-                "cache_dir": info.cache_dir,
-                "metadata_cached": info.metadata_cached,
-                "templates_cached": info.templates_cached,
-                "images_cached": info.images_cached,
-                "characters": info.characters,
-                "actions": info.actions,
-            }),
-        ))
+        );
     }
+    let info = empty_asset_info(&store);
+    error_response(DeckVisionError::with_details(
+        "asset_cache_not_ready",
+        "Asset metadata and template cache are not ready.",
+        json!({
+            "ok": false,
+            "endpoint": info.endpoint,
+            "cache_dir": info.cache_dir,
+            "metadata_cached": info.metadata_cached,
+            "templates_cached": info.templates_cached,
+            "images_cached": info.images_cached,
+            "characters": info.characters,
+            "actions": info.actions,
+        }),
+    ))
 }
 
 async fn assets_info(State(state): State<AppState>) -> Response {
-    let info = state.settings.store().info();
-    let templates_version = resolve_templates_hash(&state).await;
-    no_store_json(
-        StatusCode::OK,
-        &AssetsInfoResponse {
-            templates_version,
-            info,
-        },
-    )
+    let store = state.settings.store();
+    if let Some(loaded) = state.loaded.load().as_ref() {
+        no_store_json(
+            StatusCode::OK,
+            &AssetsInfoResponse {
+                templates_version: Some(loaded.hash.clone()),
+                info: loaded.asset_info(&store),
+            },
+        )
+    } else {
+        no_store_json(
+            StatusCode::OK,
+            &AssetsInfoResponse {
+                templates_version: None,
+                info: empty_asset_info(&store),
+            },
+        )
+    }
 }
 
-async fn assets_refresh(State(state): State<AppState>) -> Response {
+async fn assets_refresh(
+    State(state): State<AppState>,
+    Query(query): Query<RefreshQuery>,
+) -> Response {
     let _guard = state.asset_lock.lock().await;
     let store = state.settings.store();
-    let templates_path = store.templates_path.clone();
-    match store.refresh().await {
-        Ok((cards, idx)) => {
-            let idx = Arc::new(idx);
-            let idx_for_hash = Arc::clone(&idx);
-            let templates_version = tokio::task::spawn_blocking(move || {
-                compute_templates_hash_sync(&templates_path, &idx_for_hash)
-            })
-            .await
-            .ok()
-            .flatten();
-            state.index.store(Arc::new(Some(idx)));
-            state
-                .templates_hash
-                .store(Arc::new(templates_version.clone()));
-            let info = store.info();
+    match store.refresh(query.wants_force()).await {
+        Ok((cards, idx, bin)) => {
+            let loaded = Arc::new(LoadedTemplates::from_index_and_bytes(Arc::new(idx), bin));
+            let templates_version = Some(loaded.hash.clone());
+            let info = loaded.asset_info(&store);
+            state.loaded.store(Arc::new(Some(loaded)));
             no_store_json(
                 StatusCode::OK,
                 &RefreshResponse {
@@ -741,27 +745,19 @@ async fn assets_refresh(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn ensure_index_loaded(state: &AppState) -> Result<Arc<TemplateIndex>, DeckVisionError> {
-    if let Some(idx) = state.index.load().as_ref() {
-        return Ok(Arc::clone(idx));
+async fn ensure_loaded(state: &AppState) -> Result<Arc<LoadedTemplates>, DeckVisionError> {
+    if let Some(loaded) = state.loaded.load().as_ref() {
+        return Ok(Arc::clone(loaded));
     }
     let _guard = state.asset_lock.lock().await;
-    if let Some(idx) = state.index.load().as_ref() {
-        return Ok(Arc::clone(idx));
+    if let Some(loaded) = state.loaded.load().as_ref() {
+        return Ok(Arc::clone(loaded));
     }
     let store = state.settings.store();
-    let templates_path = store.templates_path.clone();
-    let idx = Arc::new(store.load_or_refresh_template_index().await?);
-    let idx_for_hash = Arc::clone(&idx);
-    let hash = tokio::task::spawn_blocking(move || {
-        compute_templates_hash_sync(&templates_path, &idx_for_hash)
-    })
-    .await
-    .ok()
-    .flatten();
-    state.index.store(Arc::new(Some(Arc::clone(&idx))));
-    state.templates_hash.store(Arc::new(hash));
-    Ok(idx)
+    let (idx, bytes) = store.load_or_refresh_template_index_with_bytes().await?;
+    let loaded = Arc::new(LoadedTemplates::from_index_and_bytes(Arc::new(idx), bytes));
+    state.loaded.store(Arc::new(Some(Arc::clone(&loaded))));
+    Ok(loaded)
 }
 
 async fn recognize_handler(
@@ -828,21 +824,31 @@ async fn recognize_handler(
         ));
     }
 
-    let index = match ensure_index_loaded(&state).await {
-        Ok(idx) => idx,
+    let loaded = match ensure_loaded(&state).await {
+        Ok(l) => l,
         Err(err) => return error_response(err),
     };
 
-    let index_for_run = Arc::clone(&index);
+    let _permit = match state.recognize_semaphore.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(DeckVisionError::with_details(
+                "internal_server_error",
+                "Recognition queue unavailable.",
+                json!({ "cause": e.to_string() }),
+            ));
+        }
+    };
+
+    let index_for_run = Arc::clone(&loaded.index);
     let result = tokio::task::spawn_blocking(move || recognize_image_bytes(&bytes, &index_for_run)).await;
+    drop(_permit);
     match result {
         Ok(Ok((output, timing))) => {
             if query.wants_details() {
                 let endpoint = state.settings.store().endpoint;
-                let by_id: HashMap<i64, &CardAsset> =
-                    index.cards.iter().map(|c| (c.id, c)).collect();
                 let to_detail = |id: i64| -> CardDetail {
-                    if let Some(card) = by_id.get(&id) {
+                    if let Some(card) = loaded.index.card_by_id(id) {
                         let english_name = if card.english_name.is_empty() {
                             card.name.clone()
                         } else {
@@ -1147,9 +1153,11 @@ mod tests {
                 cache_dir: Some(tmp.path().to_path_buf()),
                 max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             },
-            index: Arc::new(ArcSwap::from_pointee(Some(index))),
-            templates_hash: Arc::new(ArcSwap::from_pointee(None)),
+            loaded: Arc::new(ArcSwap::from_pointee(Some(Arc::new(
+                LoadedTemplates::from_index(index),
+            )))),
             asset_lock: Arc::new(Mutex::new(())),
+            recognize_semaphore: Arc::new(Semaphore::new(2)),
         };
         let app_with_idx = Router::new()
             .route("/v1/recognize", post(recognize_handler))
@@ -1247,18 +1255,65 @@ mod tests {
                 cache_dir: Some(tmp.path().to_path_buf()),
                 max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             },
-            index: Arc::new(ArcSwap::from_pointee(Some(index))),
-            templates_hash: Arc::new(ArcSwap::from_pointee(None)),
+            loaded: Arc::new(ArcSwap::from_pointee(Some(Arc::new(
+                LoadedTemplates::from_index(index),
+            )))),
             asset_lock: Arc::new(Mutex::new(())),
+            recognize_semaphore: Arc::new(Semaphore::new(2)),
         };
+        let compression = CompressionLayer::new().compress_when(
+            DefaultPredicate::new().and(NotForContentType::new("application/octet-stream")),
+        );
         let app = Router::new()
+            .route("/", get(index_page))
+            .route("/assets/{hash}/worker.js", get(worker_js_versioned))
             .route("/v1/recognize", post(recognize_handler))
             .route("/v1/templates.bin", get(templates_bin))
             .route(
                 "/v1/templates/{hash}/templates.bin",
                 get(templates_bin_versioned),
             )
+            .layer(compression)
             .with_state(state);
+
+        let gz_html = app
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_html.status(), StatusCode::OK);
+        assert_eq!(gz_html.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+
+        let gz_worker = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/assets/{}/worker.js", worker_hash()))
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_worker.status(), StatusCode::OK);
+        assert_eq!(gz_worker.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+
+        let no_gz_tpl = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/templates.bin")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_gz_tpl.status(), StatusCode::OK);
+        assert!(no_gz_tpl.headers().get(header::CONTENT_ENCODING).is_none());
 
         let t_res = app
             .clone()
