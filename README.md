@@ -102,4 +102,4 @@ For **Railway**:
 - **Builder**: Uses the root `Dockerfile` with `rust:1.100.1-slim-trixie` -> `debian:trixie-slim` and pure Docker layer dependency caching (no service-scoped BuildKit cache mount IDs required) plus graceful `SIGTERM` shutdown.
 - **Healthcheck path**: `/healthz` (returns `200` immediately while `/readyz` warms the card index in the background).
 - **Port**: Reads Railway's injected `PORT` environment variable automatically.
-- **Persistent Volume (optional)**: Mount at `/var/cache/piovision` to persist `cards.json` and `templates.bin` across deploys (note: container runs as non-root user `piovision`).
+- **Persistent Volume (optional)**: Mount at `/var/cache/piovision` to persist `cards.json` and `templates.bin` across deploys (the container runs as `root` by default for out-of-the-box volume write compatibility).
