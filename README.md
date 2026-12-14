@@ -73,8 +73,8 @@ mise run serve
 - `GET /assets/{hash}/favicon.svg` & `GET /favicon.svg` — SVG app icon (`public, max-age=31536000, immutable` when matching the current hash; `no-cache` + `ETag` otherwise).
 - `GET /healthz` — process health check (`{"ok": true}`, `Cache-Control: no-store`).
 - `GET /readyz` — `200` with `templates_version` when metadata and `templates.bin` are cached, `503` (`asset_cache_not_ready`) otherwise (`Cache-Control: no-store`).
-- `GET /v1/assets` — asset cache status and active `templates_version` (`Cache-Control: no-store`).
-- `POST /v1/assets/refresh` — concurrently refreshes metadata/images (reusing unchanged card faces by default; pass `?force=1` for a full rebuild), rebuilds `templates.bin`, atomically swaps the in-memory snapshot, and updates `templates_version` (`no-store`).
+- `GET /v1/assets` — asset cache status, active `templates_version`, and `templates_bytes` (`Cache-Control: no-store`).
+- `POST /v1/assets/refresh` — concurrently refreshes metadata/images (reusing unchanged templates and skipping JPEG re-encoding on no-op refreshes; pass `?force=1` for a full rebuild), atomically swaps the in-memory snapshot, and returns detailed version/size info, per-stage `timing`, and bounded card diffs (`added`, `removed`, `updated`) (`no-store`).
 - `POST /v1/recognize` — accepts `multipart/form-data` field `image` in memory (no temp files) and runs recognition on `tokio::task::spawn_blocking` guarded by a concurrency semaphore (`no-store`). Pass `?details=1` to include `character_details`, `card_details`, and `timing`.
 
 Environment variables:

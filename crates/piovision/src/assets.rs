@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
 use futures::stream::{self, StreamExt};
@@ -15,6 +15,21 @@ use sha1::{Digest, Sha1};
 use tempfile::NamedTempFile;
 
 pub const DEFAULT_ENDPOINT: &str = "https://static-data.piovium.org/api/v5";
+pub const MAX_DIFF_ITEMS: usize = 50;
+
+pub fn compute_short_hash(bytes: &[u8]) -> String {
+    let digest = Sha1::digest(bytes);
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn round_ms(elapsed: Duration) -> f64 {
+    (elapsed.as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AssetInfo {
@@ -25,6 +40,88 @@ pub struct AssetInfo {
     pub images_cached: usize,
     pub characters: usize,
     pub actions: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshCardSummary {
+    pub id: i64,
+    pub share_id: u16,
+    pub kind: CardKind,
+    pub name: String,
+    pub english_name: String,
+    pub card_face: String,
+}
+
+impl From<&CardAsset> for RefreshCardSummary {
+    fn from(card: &CardAsset) -> Self {
+        Self {
+            id: card.id,
+            share_id: card.share_id,
+            kind: card.kind,
+            name: card.name.clone(),
+            english_name: card.english_name.clone(),
+            card_face: card.card_face.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshCardUpdate {
+    pub id: i64,
+    pub share_id: u16,
+    pub kind: CardKind,
+    pub name: String,
+    pub english_name: String,
+    pub card_face: String,
+    pub face_changed: bool,
+    pub metadata_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_english_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_card_face: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RefreshTiming {
+    pub metadata_ms: f64,
+    pub download_ms: f64,
+    pub build_ms: f64,
+    pub total_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshReport {
+    pub forced: bool,
+    pub changed: bool,
+    pub initial_build: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_templates_version: Option<String>,
+    pub templates_bytes: usize,
+    pub previous_cards: usize,
+    pub previous_characters: usize,
+    pub previous_actions: usize,
+    pub downloaded: usize,
+    pub reused: usize,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub updated_count: usize,
+    pub face_updated_count: usize,
+    pub metadata_updated_count: usize,
+    pub diff_truncated: bool,
+    pub added: Vec<RefreshCardSummary>,
+    pub removed: Vec<RefreshCardSummary>,
+    pub updated: Vec<RefreshCardUpdate>,
+    pub timing: RefreshTiming,
+}
+
+pub struct RefreshOutcome {
+    pub cards: Vec<CardAsset>,
+    pub index: TemplateIndex,
+    pub bin: Vec<u8>,
+    pub templates_version: String,
+    pub report: RefreshReport,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,11 +248,10 @@ impl AssetStore {
     /// Streams card-face downloads and extracts compact template features on the fly,
     /// avoiding holding decoded full-resolution images in RAM or writing 39 MB of raw images to disk.
     /// When `force` is false and an existing valid v4 `templates.bin` is present, unchanged
-    /// `(id, card_face)` templates are reused directly while fresh API metadata is applied.
-    pub async fn refresh(
-        &self,
-        force: bool,
-    ) -> Result<(Vec<CardAsset>, TemplateIndex, Vec<u8>), DeckVisionError> {
+    /// `(id, card_face)` templates are reused directly; when metadata and order are also unchanged,
+    /// the cached `templates.bin` is kept untouched to prevent lossy JPEG re-encoding.
+    pub async fn refresh(&self, force: bool) -> Result<RefreshOutcome, DeckVisionError> {
+        let t_total = Instant::now();
         std::fs::create_dir_all(&self.cache_dir).map_err(|e| {
             DeckVisionError::with_details(
                 "asset_fetch_failed",
@@ -164,19 +260,36 @@ impl AssetStore {
             )
         })?;
 
-        let existing_index = if !force && self.templates_path.exists() {
+        let (prev_hash, prev_cards_from_bin, mut existing_pair) = if self.templates_path.exists() {
             let path = self.templates_path.clone();
             tokio::task::spawn_blocking(move || {
-                std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| TemplateIndex::from_bytes(&bytes).ok())
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return (None, None, None);
+                };
+                let hash = compute_short_hash(&bytes);
+                let decoded = TemplateIndex::from_bytes(&bytes).ok();
+                let prev_cards = decoded.as_ref().map(|idx| idx.cards.clone());
+                let pair = if force {
+                    None
+                } else {
+                    decoded.map(|idx| (idx, bytes))
+                };
+                (Some(hash), prev_cards, pair)
             })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or((None, None, None))
         } else {
-            None
+            (None, None, None)
         };
+
+        let previous_cards = prev_cards_from_bin.unwrap_or_else(|| self.load_cards_optional());
+        let previous_cards_count = previous_cards.len();
+        let previous_characters = previous_cards
+            .iter()
+            .filter(|c| c.kind == CardKind::Character)
+            .count();
+        let previous_actions = previous_cards_count.saturating_sub(previous_characters);
+        let initial_build = prev_hash.is_none() && previous_cards.is_empty();
 
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
@@ -191,6 +304,7 @@ impl AssetStore {
                 )
             })?;
 
+        let t_meta = Instant::now();
         let char_url = format!("{}/data/beta/CHS/characters", self.endpoint);
         let act_url = format!("{}/data/beta/CHS/entities", self.endpoint);
         let (char_res, act_res) = tokio::try_join!(
@@ -200,10 +314,13 @@ impl AssetStore {
 
         let mut cards = parse_cards(&char_res, CardKind::Character);
         cards.extend(parse_cards(&act_res, CardKind::Action));
+        let metadata_ms = round_ms(t_meta.elapsed());
 
-        let existing_lookup: HashMap<(i64, &str), usize> = existing_index
+        let diff = compute_card_diff(&previous_cards, &cards);
+
+        let existing_lookup: HashMap<(i64, &str), usize> = existing_pair
             .as_ref()
-            .map(|idx| {
+            .map(|(idx, _)| {
                 idx.cards
                     .iter()
                     .enumerate()
@@ -212,21 +329,100 @@ impl AssetStore {
             })
             .unwrap_or_default();
 
-        let mut fine_slots: Vec<Option<Vec<u8>>> = vec![None; cards.len()];
+        let mut reused_indices: Vec<Option<usize>> = Vec::with_capacity(cards.len());
         let mut to_fetch: Vec<(usize, CardAsset)> = Vec::new();
         for (idx, card) in cards.iter().enumerate() {
-            if let Some(ref existing) = existing_index
-                && let Some(&old_idx) = existing_lookup.get(&(card.id, card.card_face.as_str()))
-            {
-                let off = old_idx * FINE_RGB_LEN;
-                fine_slots[idx] = Some(existing.fine_full_rgb[off..off + FINE_RGB_LEN].to_vec());
+            if let Some(&old_idx) = existing_lookup.get(&(card.id, card.card_face.as_str())) {
+                reused_indices.push(Some(old_idx));
             } else {
+                reused_indices.push(None);
                 to_fetch.push((idx, card.clone()));
             }
         }
         drop(existing_lookup);
-        drop(existing_index);
 
+        let downloaded = to_fetch.len();
+        let reused = cards.len().saturating_sub(downloaded);
+
+        let is_noop = !force
+            && to_fetch.is_empty()
+            && existing_pair
+                .as_ref()
+                .is_some_and(|(existing_idx, _)| cards_semantically_equal(&existing_idx.cards, &cards));
+        if is_noop && let Some((existing_idx, existing_bin)) = existing_pair.take() {
+            if !self.metadata_path.exists() {
+                let meta_json = serde_json::to_vec_pretty(&cards).map_err(|e| {
+                    DeckVisionError::with_details(
+                        "asset_fetch_failed",
+                        "Failed to serialize card metadata.",
+                        json!({ "cause": e.to_string() }),
+                    )
+                })?;
+                write_atomic(&self.metadata_path, &meta_json).map_err(|e| {
+                    DeckVisionError::with_details(
+                        "asset_fetch_failed",
+                        "Failed to write cached card metadata.",
+                        json!({ "cause": e.to_string() }),
+                    )
+                })?;
+            }
+            let legacy_images = self.cache_dir.join("images");
+            if legacy_images.exists() {
+                let _ = std::fs::remove_dir_all(&legacy_images);
+            }
+            let templates_version = prev_hash
+                .clone()
+                .unwrap_or_else(|| compute_short_hash(&existing_bin));
+            let templates_bytes = existing_bin.len();
+            let report = RefreshReport {
+                forced: false,
+                changed: false,
+                initial_build: false,
+                previous_templates_version: prev_hash,
+                templates_bytes,
+                previous_cards: previous_cards_count,
+                previous_characters,
+                previous_actions,
+                downloaded: 0,
+                reused,
+                added_count: diff.added_count,
+                removed_count: diff.removed_count,
+                updated_count: diff.updated_count,
+                face_updated_count: diff.face_updated_count,
+                metadata_updated_count: diff.metadata_updated_count,
+                diff_truncated: diff.diff_truncated,
+                added: diff.added,
+                removed: diff.removed,
+                updated: diff.updated,
+                timing: RefreshTiming {
+                    metadata_ms,
+                    download_ms: 0.0,
+                    build_ms: 0.0,
+                    total_ms: round_ms(t_total.elapsed()),
+                },
+            };
+            return Ok(RefreshOutcome {
+                cards,
+                index: existing_idx,
+                bin: existing_bin,
+                templates_version,
+                report,
+            });
+        }
+
+        let mut fine_slots: Vec<Option<Vec<u8>>> = vec![None; cards.len()];
+        if let Some((ref existing_idx, _)) = existing_pair {
+            for (idx, old_opt) in reused_indices.into_iter().enumerate() {
+                if let Some(old_idx) = old_opt {
+                    let off = old_idx * FINE_RGB_LEN;
+                    fine_slots[idx] =
+                        Some(existing_idx.fine_full_rgb[off..off + FINE_RGB_LEN].to_vec());
+                }
+            }
+        }
+        drop(existing_pair);
+
+        let t_dl = Instant::now();
         if !to_fetch.is_empty() {
             let endpoint = self.endpoint.clone();
             let mut stream = stream::iter(to_fetch.into_iter().map(|(idx, card)| {
@@ -265,7 +461,13 @@ impl AssetStore {
                 fine_slots[idx] = Some(fine_full);
             }
         }
+        let download_ms = if downloaded == 0 {
+            0.0
+        } else {
+            round_ms(t_dl.elapsed())
+        };
 
+        let t_build = Instant::now();
         let mut fine_full_rgb = Vec::with_capacity(cards.len() * FINE_RGB_LEN);
         for slot in fine_slots {
             let bytes = slot.ok_or_else(|| {
@@ -318,7 +520,51 @@ impl AssetStore {
             let _ = std::fs::remove_dir_all(&legacy_images);
         }
 
-        Ok((cards, index, bin))
+        let build_ms = round_ms(t_build.elapsed());
+        let templates_version = compute_short_hash(&bin);
+        let templates_bytes = bin.len();
+        let changed = initial_build
+            || force
+            || diff.added_count > 0
+            || diff.removed_count > 0
+            || diff.updated_count > 0
+            || prev_hash.as_deref() != Some(templates_version.as_str());
+
+        let report = RefreshReport {
+            forced: force,
+            changed,
+            initial_build,
+            previous_templates_version: prev_hash,
+            templates_bytes,
+            previous_cards: previous_cards_count,
+            previous_characters,
+            previous_actions,
+            downloaded,
+            reused,
+            added_count: diff.added_count,
+            removed_count: diff.removed_count,
+            updated_count: diff.updated_count,
+            face_updated_count: diff.face_updated_count,
+            metadata_updated_count: diff.metadata_updated_count,
+            diff_truncated: diff.diff_truncated,
+            added: diff.added,
+            removed: diff.removed,
+            updated: diff.updated,
+            timing: RefreshTiming {
+                metadata_ms,
+                download_ms,
+                build_ms,
+                total_ms: round_ms(t_total.elapsed()),
+            },
+        };
+
+        Ok(RefreshOutcome {
+            cards,
+            index,
+            bin,
+            templates_version,
+            report,
+        })
     }
 
     pub async fn load_or_refresh_template_index_with_bytes(
@@ -335,8 +581,8 @@ impl AssetStore {
                 return Ok(pair);
             }
         }
-        let (_cards, index, bytes) = self.refresh(false).await?;
-        Ok((index, bytes))
+        let outcome = self.refresh(false).await?;
+        Ok((outcome.index, outcome.bin))
     }
 
     pub async fn load_or_refresh_template_index(&self) -> Result<TemplateIndex, DeckVisionError> {
@@ -483,4 +729,107 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     tmp.flush()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+fn cards_semantically_equal(a: &[CardAsset], b: &[CardAsset]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.id == y.id
+                && x.share_id == y.share_id
+                && x.kind == y.kind
+                && x.name == y.name
+                && x.english_name == y.english_name
+                && x.card_face == y.card_face
+        })
+}
+
+struct CardDiff {
+    added_count: usize,
+    removed_count: usize,
+    updated_count: usize,
+    face_updated_count: usize,
+    metadata_updated_count: usize,
+    diff_truncated: bool,
+    added: Vec<RefreshCardSummary>,
+    removed: Vec<RefreshCardSummary>,
+    updated: Vec<RefreshCardUpdate>,
+}
+
+fn compute_card_diff(previous: &[CardAsset], current: &[CardAsset]) -> CardDiff {
+    let prev_map: HashMap<i64, &CardAsset> = previous.iter().map(|c| (c.id, c)).collect();
+    let curr_ids: HashSet<i64> = current.iter().map(|c| c.id).collect();
+
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+    let mut updated_count = 0usize;
+    let mut face_updated_count = 0usize;
+    let mut metadata_updated_count = 0usize;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut updated = Vec::new();
+
+    for card in current {
+        if let Some(&old) = prev_map.get(&card.id) {
+            let face_changed = old.card_face != card.card_face;
+            let metadata_changed = old.name != card.name
+                || old.english_name != card.english_name
+                || old.share_id != card.share_id
+                || old.kind != card.kind;
+            if face_changed || metadata_changed {
+                updated_count += 1;
+                if face_changed {
+                    face_updated_count += 1;
+                }
+                if metadata_changed {
+                    metadata_updated_count += 1;
+                }
+                if updated.len() < MAX_DIFF_ITEMS {
+                    updated.push(RefreshCardUpdate {
+                        id: card.id,
+                        share_id: card.share_id,
+                        kind: card.kind,
+                        name: card.name.clone(),
+                        english_name: card.english_name.clone(),
+                        card_face: card.card_face.clone(),
+                        face_changed,
+                        metadata_changed,
+                        previous_name: (old.name != card.name).then(|| old.name.clone()),
+                        previous_english_name: (old.english_name != card.english_name)
+                            .then(|| old.english_name.clone()),
+                        previous_card_face: face_changed.then(|| old.card_face.clone()),
+                    });
+                }
+            }
+        } else {
+            added_count += 1;
+            if added.len() < MAX_DIFF_ITEMS {
+                added.push(RefreshCardSummary::from(card));
+            }
+        }
+    }
+
+    for old in previous {
+        if !curr_ids.contains(&old.id) {
+            removed_count += 1;
+            if removed.len() < MAX_DIFF_ITEMS {
+                removed.push(RefreshCardSummary::from(old));
+            }
+        }
+    }
+
+    let diff_truncated = added_count > MAX_DIFF_ITEMS
+        || removed_count > MAX_DIFF_ITEMS
+        || updated_count > MAX_DIFF_ITEMS;
+
+    CardDiff {
+        added_count,
+        removed_count,
+        updated_count,
+        face_updated_count,
+        metadata_updated_count,
+        diff_truncated,
+        added,
+        removed,
+        updated,
+    }
 }

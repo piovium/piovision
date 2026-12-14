@@ -13,7 +13,6 @@ use piovision_core::index::{CardKind, TemplateIndex};
 use piovision_core::recognize::{RecognitionTiming, recognize_image_bytes};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha1::{Digest, Sha1};
 use tokio::sync::{Mutex, Semaphore};
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
@@ -31,13 +30,7 @@ const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
 fn compute_hash(bytes: &[u8]) -> String {
-    let digest = Sha1::digest(bytes);
-    let mut hex = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    crate::assets::compute_short_hash(bytes)
 }
 
 fn format_etag(hash: &str) -> String {
@@ -135,7 +128,7 @@ fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
-use crate::assets::{AssetInfo, AssetStore};
+use crate::assets::{AssetInfo, AssetStore, RefreshReport};
 
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
@@ -254,12 +247,16 @@ struct RefreshResponse {
     templates_version: Option<String>,
     #[serde(flatten)]
     info: AssetInfo,
+    #[serde(flatten)]
+    report: RefreshReport,
 }
 
 #[derive(Serialize)]
 struct AssetsInfoResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     templates_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    templates_bytes: Option<usize>,
     #[serde(flatten)]
     info: AssetInfo,
 }
@@ -705,6 +702,7 @@ async fn assets_info(State(state): State<AppState>) -> Response {
             StatusCode::OK,
             &AssetsInfoResponse {
                 templates_version: Some(loaded.hash.clone()),
+                templates_bytes: Some(loaded.raw_bytes.len()),
                 info: loaded.asset_info(&store),
             },
         )
@@ -713,6 +711,7 @@ async fn assets_info(State(state): State<AppState>) -> Response {
             StatusCode::OK,
             &AssetsInfoResponse {
                 templates_version: None,
+                templates_bytes: None,
                 info: empty_asset_info(&store),
             },
         )
@@ -725,9 +724,19 @@ async fn assets_refresh(
 ) -> Response {
     let _guard = state.asset_lock.lock().await;
     let store = state.settings.store();
+    let prev_loaded_hash = state.loaded.load().as_ref().as_ref().map(|l| l.hash.clone());
     match store.refresh(query.wants_force()).await {
-        Ok((cards, idx, bin)) => {
-            let loaded = Arc::new(LoadedTemplates::from_index_and_bytes(Arc::new(idx), bin));
+        Ok(mut outcome) => {
+            if outcome.report.previous_templates_version.is_none()
+                && let Some(prev) = prev_loaded_hash
+            {
+                outcome.report.changed |= prev != outcome.templates_version;
+                outcome.report.previous_templates_version = Some(prev);
+            }
+            let loaded = Arc::new(LoadedTemplates::from_index_and_bytes(
+                Arc::new(outcome.index),
+                outcome.bin,
+            ));
             let templates_version = Some(loaded.hash.clone());
             let info = loaded.asset_info(&store);
             state.loaded.store(Arc::new(Some(loaded)));
@@ -735,9 +744,10 @@ async fn assets_refresh(
                 StatusCode::OK,
                 &RefreshResponse {
                     ok: true,
-                    cards: cards.len(),
+                    cards: outcome.cards.len(),
                     templates_version,
                     info,
+                    report: outcome.report,
                 },
             )
         }
@@ -1418,5 +1428,229 @@ mod tests {
         );
         assert_eq!(body["character_details"][0]["english_name"], "EN Card 0");
         assert!(body["timing"]["total_ms"].as_f64().unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn assets_refresh_returns_detailed_diff_preserves_noop_and_supports_force() {
+        use std::collections::HashMap;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone)]
+        struct UpstreamState {
+            characters: Vec<Value>,
+            actions: Vec<Value>,
+            images: HashMap<String, Vec<u8>>,
+        }
+
+        let mk_img = |color: [u8; 3], pat: u8| -> Vec<u8> {
+            piovision_core::image_io::encode_png_bytes(&make_synthetic_card(color, pat))
+        };
+
+        let mut images = HashMap::new();
+        images.insert("Face_1".into(), mk_img([40, 80, 120], 1));
+        images.insert("Face_2".into(), mk_img([90, 50, 140], 2));
+        images.insert("Face_2_v2".into(), mk_img([200, 30, 60], 9));
+        images.insert("Face_10".into(), mk_img([30, 170, 80], 3));
+        images.insert("Face_11".into(), mk_img([180, 120, 40], 4));
+        images.insert("Face_12".into(), mk_img([70, 180, 190], 5));
+
+        let upstream_state = Arc::new(StdMutex::new(UpstreamState {
+            characters: vec![
+                json!({ "id": 1, "shareId": 1, "name": "角色一", "englishName": "Char One", "cardFace": "Face_1" }),
+                json!({ "id": 2, "shareId": 2, "name": "角色二", "englishName": "Char Two", "cardFace": "Face_2" }),
+            ],
+            actions: vec![
+                json!({ "id": 10, "shareId": 10, "name": "行动十", "englishName": "Action Ten", "cardFace": "Face_10" }),
+                json!({ "id": 11, "shareId": 11, "name": "行动十一", "englishName": "Action Eleven", "cardFace": "Face_11" }),
+            ],
+            images,
+        }));
+
+        let mock_router = Router::new()
+            .route(
+                "/data/beta/CHS/characters",
+                get({
+                    let st = Arc::clone(&upstream_state);
+                    move || async move {
+                        let data = st.lock().unwrap().characters.clone();
+                        Json(json!({ "success": true, "data": data }))
+                    }
+                }),
+            )
+            .route(
+                "/data/beta/CHS/entities",
+                get({
+                    let st = Arc::clone(&upstream_state);
+                    move || async move {
+                        let data = st.lock().unwrap().actions.clone();
+                        Json(json!({ "success": true, "data": data }))
+                    }
+                }),
+            )
+            .route(
+                "/image/raw/{face}",
+                get({
+                    let st = Arc::clone(&upstream_state);
+                    move |Path(face): Path<String>| async move {
+                        let bytes = st
+                            .lock()
+                            .unwrap()
+                            .images
+                            .get(&face)
+                            .cloned()
+                            .expect("mock image exists");
+                        ([(header::CONTENT_TYPE, "image/png")], bytes)
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let app = create_app(ServerSettings {
+            endpoint: Some(format!("http://{addr}")),
+            cache_dir: Some(tmp.path().to_path_buf()),
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+        });
+
+        // 1) Initial cold refresh
+        let res1 = app
+            .clone()
+            .oneshot(Request::post("/v1/assets/refresh").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res1.status(), StatusCode::OK);
+        let b1: Value =
+            serde_json::from_slice(&res1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b1["ok"], true);
+        assert_eq!(b1["forced"], false);
+        assert_eq!(b1["changed"], true);
+        assert_eq!(b1["initial_build"], true);
+        assert!(b1.get("previous_templates_version").is_none());
+        let ver1 = b1["templates_version"].as_str().unwrap().to_owned();
+        assert!(b1["templates_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(b1["cards"], 4);
+        assert_eq!(b1["previous_cards"], 0);
+        assert_eq!(b1["characters"], 2);
+        assert_eq!(b1["actions"], 2);
+        assert_eq!(b1["downloaded"], 4);
+        assert_eq!(b1["reused"], 0);
+        assert_eq!(b1["added_count"], 4);
+        assert_eq!(b1["removed_count"], 0);
+        assert_eq!(b1["updated_count"], 0);
+        assert!(b1["timing"]["total_ms"].as_f64().unwrap() >= 0.0);
+
+        // 2) No-op incremental refresh preserves identical hash and skips download/build
+        let res2 = app
+            .clone()
+            .oneshot(Request::post("/v1/assets/refresh").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), StatusCode::OK);
+        let b2: Value =
+            serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b2["forced"], false);
+        assert_eq!(b2["changed"], false);
+        assert_eq!(b2["initial_build"], false);
+        assert_eq!(b2["previous_templates_version"], ver1);
+        assert_eq!(b2["templates_version"], ver1);
+        assert_eq!(b2["downloaded"], 0);
+        assert_eq!(b2["reused"], 4);
+        assert_eq!(b2["added_count"], 0);
+        assert_eq!(b2["removed_count"], 0);
+        assert_eq!(b2["updated_count"], 0);
+        assert_eq!(b2["timing"]["download_ms"], 0.0);
+        assert_eq!(b2["timing"]["build_ms"], 0.0);
+
+        // 3) Mutate upstream: add 12, remove 10, face-update 2, metadata-update 11
+        {
+            let mut st = upstream_state.lock().unwrap();
+            st.characters = vec![
+                json!({ "id": 1, "shareId": 1, "name": "角色一", "englishName": "Char One", "cardFace": "Face_1" }),
+                json!({ "id": 2, "shareId": 2, "name": "角色二", "englishName": "Char Two", "cardFace": "Face_2_v2" }),
+            ];
+            st.actions = vec![
+                json!({ "id": 11, "shareId": 11, "name": "行动十一改", "englishName": "Action Eleven Revised", "cardFace": "Face_11" }),
+                json!({ "id": 12, "shareId": 12, "name": "行动十二", "englishName": "Action Twelve", "cardFace": "Face_12" }),
+            ];
+        }
+
+        let res3 = app
+            .clone()
+            .oneshot(Request::post("/v1/assets/refresh").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res3.status(), StatusCode::OK);
+        let b3: Value =
+            serde_json::from_slice(&res3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b3["forced"], false);
+        assert_eq!(b3["changed"], true);
+        assert_eq!(b3["initial_build"], false);
+        assert_eq!(b3["previous_templates_version"], ver1);
+        let ver3 = b3["templates_version"].as_str().unwrap().to_owned();
+        assert_ne!(ver3, ver1);
+        assert_eq!(b3["cards"], 4);
+        assert_eq!(b3["previous_cards"], 4);
+        assert_eq!(b3["downloaded"], 2);
+        assert_eq!(b3["reused"], 2);
+        assert_eq!(b3["added_count"], 1);
+        assert_eq!(b3["removed_count"], 1);
+        assert_eq!(b3["updated_count"], 2);
+        assert_eq!(b3["face_updated_count"], 1);
+        assert_eq!(b3["metadata_updated_count"], 1);
+        assert_eq!(b3["added"][0]["id"], 12);
+        assert_eq!(b3["removed"][0]["id"], 10);
+        let updated = b3["updated"].as_array().unwrap();
+        let u_face = updated.iter().find(|u| u["id"] == 2).unwrap();
+        assert_eq!(u_face["face_changed"], true);
+        assert_eq!(u_face["metadata_changed"], false);
+        assert_eq!(u_face["previous_card_face"], "Face_2");
+        let u_meta = updated.iter().find(|u| u["id"] == 11).unwrap();
+        assert_eq!(u_meta["face_changed"], false);
+        assert_eq!(u_meta["metadata_changed"], true);
+        assert_eq!(u_meta["previous_name"], "行动十一");
+        assert_eq!(u_meta["previous_english_name"], "Action Eleven");
+
+        // 4) Forced rebuild re-downloads all 4 templates while keeping previous version/cards accurate
+        let res4 = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/assets/refresh?force=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res4.status(), StatusCode::OK);
+        let b4: Value =
+            serde_json::from_slice(&res4.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b4["forced"], true);
+        assert_eq!(b4["changed"], true);
+        assert_eq!(b4["initial_build"], false);
+        assert_eq!(b4["previous_templates_version"], ver3);
+        let ver4 = b4["templates_version"].as_str().unwrap().to_owned();
+        assert_eq!(b4["downloaded"], 4);
+        assert_eq!(b4["reused"], 0);
+        assert_eq!(b4["added_count"], 0);
+        assert_eq!(b4["removed_count"], 0);
+        assert_eq!(b4["updated_count"], 0);
+
+        // 5) GET /v1/assets includes active templates_bytes and matching version
+        let info_res = app
+            .oneshot(Request::get("/v1/assets").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(info_res.status(), StatusCode::OK);
+        let info_body: Value =
+            serde_json::from_slice(&info_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(info_body["templates_version"], ver4);
+        assert_eq!(info_body["templates_bytes"], b4["templates_bytes"]);
+
+        mock_task.abort();
     }
 }

@@ -117,23 +117,41 @@ async fn async_main() -> ExitCode {
             let store = AssetStore::new(endpoint, cache_dir);
             match action {
                 AssetsAction::Refresh { force } => match store.refresh(force).await {
-                    Ok((cards, _idx, _bin)) => {
+                    Ok(outcome) => {
                         let info = store.info();
-                        println!(
-                            "{}",
-                            serde_json::to_string(&json!({
-                                "ok": true,
-                                "cards": cards.len(),
-                                "endpoint": info.endpoint,
-                                "cache_dir": info.cache_dir,
-                                "metadata_cached": info.metadata_cached,
-                                "templates_cached": info.templates_cached,
-                                "images_cached": info.images_cached,
-                                "characters": info.characters,
-                                "actions": info.actions,
-                            }))
-                            .expect("json serialization succeeds")
-                        );
+                        let payload = json!({
+                            "ok": true,
+                            "cards": outcome.cards.len(),
+                            "templates_version": outcome.templates_version,
+                            "endpoint": info.endpoint,
+                            "cache_dir": info.cache_dir,
+                            "metadata_cached": info.metadata_cached,
+                            "templates_cached": info.templates_cached,
+                            "images_cached": info.images_cached,
+                            "characters": info.characters,
+                            "actions": info.actions,
+                            "forced": outcome.report.forced,
+                            "changed": outcome.report.changed,
+                            "initial_build": outcome.report.initial_build,
+                            "previous_templates_version": outcome.report.previous_templates_version,
+                            "templates_bytes": outcome.report.templates_bytes,
+                            "previous_cards": outcome.report.previous_cards,
+                            "previous_characters": outcome.report.previous_characters,
+                            "previous_actions": outcome.report.previous_actions,
+                            "downloaded": outcome.report.downloaded,
+                            "reused": outcome.report.reused,
+                            "added_count": outcome.report.added_count,
+                            "removed_count": outcome.report.removed_count,
+                            "updated_count": outcome.report.updated_count,
+                            "face_updated_count": outcome.report.face_updated_count,
+                            "metadata_updated_count": outcome.report.metadata_updated_count,
+                            "diff_truncated": outcome.report.diff_truncated,
+                            "added": outcome.report.added,
+                            "removed": outcome.report.removed,
+                            "updated": outcome.report.updated,
+                            "timing": outcome.report.timing,
+                        });
+                        println!("{payload}");
                         ExitCode::SUCCESS
                     }
                     Err(err) => print_error_and_exit(&err),
